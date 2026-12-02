@@ -239,7 +239,11 @@ function route() {
   $('.side').classList.remove('open');
   const view = $('#view');
   if (!S.project && p !== 'admin') { $('#page-title').textContent = '尚無專案'; view.innerHTML = `<div class="card"><p>目前沒有任何專案。</p>${canEdit() ? '<button class="btn primary" id="empty-new">＋ 新增專案</button>' : '<p class="muted">請聯絡編輯者或管理者建立專案。</p>'}</div>`; $('#empty-new')?.addEventListener('click', () => openProjectForm(null)); return; }
-  if (p === 'dashboard') { $('#page-title').textContent = PAGES.dashboard; viewDashboard(view); }
+  if (p === 'dashboard') {
+    $('#page-title').textContent = PAGES.dashboard; viewDashboard(view);
+    $('#page-actions').innerHTML = '<button class="btn" id="btn-pptx" title="把目前儀表板內容匯出成 PowerPoint">匯出 PowerPoint</button>';
+    $('#btn-pptx').onclick = e => exportDashboardPptx(e.currentTarget);
+  }
   else if (p === 'icds') { const cat = CATS[arg] ? arg : 'ext_led'; $('#page-title').textContent = CATS[cat]; viewList(view, cat); }
   else if (p === 'log') { $('#page-title').textContent = PAGES.log; viewLog(view); }
   else if (p === 'admin') { if (!isAdmin()) { location.hash = '#/dashboard'; return; } $('#page-title').textContent = PAGES.admin; viewAdmin(view); }
@@ -273,41 +277,60 @@ function pieLegend(slices) {
     `<li style="--c:${x.color}"><i></i><span>${esc(x.label)}</span><b>${x.n}</b><span class="p">${(x.n / tot * 100).toFixed(0)}%</span></li>`).join('')}</ul>`;
 }
 
+// ---------- 匯出 PowerPoint ----------
+// pptxgenjs 只在按下「匯出 PowerPoint」時才從 CDN 載入（固定版本），平常不影響載入速度
+const PPTXGEN_URL = 'https://cdn.jsdelivr.net/npm/pptxgenjs@4.0.1/dist/pptxgen.bundle.js';
+let pptxLoading = null;
+function loadPptxGen() {
+  if (window.PptxGenJS) return Promise.resolve(window.PptxGenJS);
+  if (!pptxLoading) pptxLoading = new Promise((res, rej) => {
+    const el = document.createElement('script');
+    el.src = PPTXGEN_URL;
+    el.onload = () => (window.PptxGenJS ? res(window.PptxGenJS) : rej(new Error('元件載入後無法使用')));
+    el.onerror = () => rej(new Error('無法載入 PowerPoint 產生元件，請確認網路可連線 cdn.jsdelivr.net'));
+    document.head.appendChild(el);
+  }).catch(e => { pptxLoading = null; throw e; });
+  return pptxLoading;
+}
+async function exportDashboardPptx(btn) {
+  const label = btn.textContent;
+  btn.disabled = true; btn.textContent = '產生中…';
+  try {
+    if (!window.PptxExport || !window.PPTX_ASSETS) throw new Error('匯出模組未載入');
+    const PptxGenJS = await loadPptxGen();
+    const { pres, fileName } = window.PptxExport.build(dashModel(), {
+      PptxGenJS, project: S.project, ME, pieSel: S.pieSel, STATUSES, STATUS_COLOR, PIE_MODES, REV_ORDER,
+      assets: window.PPTX_ASSETS, today, fn: { partnerOf, splitTitle, dueOf, parseD, daysBetween },
+    });
+    await pres.writeFile({ fileName, compression: true });   // 壓縮後檔案小很多
+    toast(`已匯出 ${fileName}`);
+  } catch (e) {
+    toast('匯出失敗：' + (e.message || e), true);
+  } finally { btn.disabled = false; btn.textContent = label; }
+}
+
 // ---------- 總覽 ----------
-function viewDashboard(el) {
+// ---------- 儀表板資料（畫面與 PowerPoint 匯出共用，兩邊數字一定一致） ----------
+const MX_COLS = [['O', ['OPEN']], ['I', ['IN PROGRESS', 'WAIT SIGN']], ['S', ['SIGNED']], ['P', ['PENDING']], ['F', ['FROZEN']]];
+const PIE_MODES = { status: '狀態', rev: '最新版次', reply: '回覆情形', dir: '主導／從屬' };
+const REPLY_COLOR = { '已回覆': '#15803d', '未回覆': '#d97706', '逾期回覆': '#c62828', '無版本': '#9ca3af' };
+const NA_COLOR = '#d5dbe2';
+function dashModel() {
   const all = S.icds, cnt = s => all.filter(i => i.status === s).length;
   const overdue = all.filter(isOverdue).sort((a, b) => parseD(dueOf(a)) - parseD(dueOf(b)));
   const soon = all.filter(i => ACTIVE(i.status) && i.expected_end && parseD(i.expected_end) >= today && daysBetween(parseD(i.expected_end), today) <= 90)
     .sort((a, b) => a.expected_end.localeCompare(b.expected_end));
-
-  const stats = [`<div class="card stat" style="--c:#0b5cab"><div class="n">${all.length}</div><div class="l">ICD 總數</div></div>`]
-    .concat(STATUSES.map(s => `<div class="card stat" style="--c:${STATUS_COLOR[s]}"><div class="n">${cnt(s)}</div><div class="l">${s}</div></div>`))
-    .concat(`<div class="card stat" style="--c:#c62828"><div class="n">${overdue.length}</div><div class="l">逾期待處理</div></div>`).join('');
-
-  const bars = Object.entries(CATS).map(([c, name]) => {
-    const rows = all.filter(i => i.category === c), tot = rows.length || 1;
-    const seg = STATUSES.map(s => { const n = rows.filter(i => i.status === s).length; return n ? `<i title="${s}: ${n}" style="--c:${STATUS_COLOR[s]};width:${n / tot * 100}%"></i>` : ''; }).join('');
-    return `<div class="bar-row"><span>${name.replace('外部 ICD · ', '外部·')}</span><div class="bar">${seg}</div><b>${rows.length}</b></div>`;
-  }).join('');
-  const legend = STATUSES.map(s => `<span class="badge b-${statusKey(s)}">${s}</span>`).join(' ');
-
-  // 外部界面矩陣（對口單位 × 主導方向 × 狀態）
   const partners = [...new Set(all.filter(i => i.category !== 'internal').map(partnerOf))].filter(p => p !== '—').sort();
-  const col = [['O', ['OPEN']], ['I', ['IN PROGRESS', 'WAIT SIGN']], ['S', ['SIGNED']], ['P', ['PENDING']], ['F', ['FROZEN']]];
-  const cell = (rows, sts) => { const n = rows.filter(i => sts.includes(i.status)).length; return `<td class="${n ? '' : 'z'}">${n}</td>`; };
-  const mxRows = partners.map(p => {
+  const matrix = partners.map(p => {
     const a = all.filter(i => i.category === 'ext_led' && i.party === p), b = all.filter(i => i.category === 'ext_party' && i.leader === p);
-    return `<tr><td>${esc(p)}</td>${col.map(([, s], k) => cell(a, s).replace('<td', k === 0 ? '<td style="border-left:2px solid #dde3ea"' : '<td')).join('')}${col.map(([, s], k) => cell(b, s).replace('<td', k === 0 ? '<td style="border-left:2px solid #dde3ea"' : '<td')).join('')}<td style="border-left:2px solid #dde3ea"><b>${a.length + b.length}</b></td></tr>`;
-  }).join('');
-  const mxHead = col.map(([l]) => `<th>${l}</th>`).join('');
-
+    const n = (rows, sts) => rows.filter(i => sts.includes(i.status)).length;
+    return { p, led: MX_COLS.map(([, sts]) => n(a, sts)), party: MX_COLS.map(([, sts]) => n(b, sts)) };
+  });
+  const catRows = Object.entries(CATS).map(([c, name]) => { const rows = all.filter(i => i.category === c); return { c, name, n: rows.length, by: STATUSES.map(s => rows.filter(i => i.status === s).length) }; });
   // 各對口單位圓餅圖：(1) 各單位 ICD 數量佔比 (2) 每個單位自己的分佈，可切換依「狀態／主導從屬／版次」
   const pRows = Object.fromEntries(partners.map(p => [p, all.filter(i => i.category !== 'internal' && partnerOf(i) === p)]));
   const pOrder = [...partners].sort((a, b) => pRows[b].length - pRows[a].length || a.localeCompare(b));
   const shareSlices = pOrder.map((p, k) => ({ label: p, n: pRows[p].length, color: PIE_PALETTE[k % PIE_PALETTE.length] }));
-  const PIE_MODES = { status: '狀態', rev: '最新版次', reply: '回覆情形', dir: '主導／從屬' };
-  const REPLY_COLOR = { '已回覆': '#15803d', '未回覆': '#d97706', '逾期回覆': '#c62828', '無版本': '#9ca3af' };
-  const NA_COLOR = '#d5dbe2';
   const extAll = all.filter(i => i.category !== 'internal');
   const pri = k => { const x = REV_ORDER.indexOf(k); return x < 0 ? 99 : x; };
   const pRevKeys = [...new Set(extAll.map(i => i.latest_revision).filter(v => v != null && v !== ''))].sort((x, y) => pri(x) - pri(y) || String(x).localeCompare(String(y)));
@@ -333,6 +356,35 @@ function viewDashboard(el) {
     if (other) sl.push({ label: '未設定', n: other, color: NA_COLOR });
     return sl;
   };
+  const revCnt = {}; all.forEach(i => { if (i.latest_revision != null) revCnt[i.latest_revision] = (revCnt[i.latest_revision] || 0) + 1; });
+  const ri = k => { const x = REV_ORDER.indexOf(k); return x < 0 ? 99 : x; };
+  const revKeys = Object.keys(revCnt).sort((a, b) => ri(a) - ri(b) || a.localeCompare(b));
+  return { all, cnt, overdue, soon, partners, matrix, catRows, pRows, pOrder, shareSlices, tileSlices, revCnt, revKeys };
+}
+
+function viewDashboard(el) {
+  const { all, cnt, overdue, soon, partners, pRows, pOrder, shareSlices, tileSlices, revCnt, revKeys } = dashModel();
+
+  const stats = [`<div class="card stat" style="--c:#0b5cab"><div class="n">${all.length}</div><div class="l">ICD 總數</div></div>`]
+    .concat(STATUSES.map(s => `<div class="card stat" style="--c:${STATUS_COLOR[s]}"><div class="n">${cnt(s)}</div><div class="l">${s}</div></div>`))
+    .concat(`<div class="card stat" style="--c:#c62828"><div class="n">${overdue.length}</div><div class="l">逾期待處理</div></div>`).join('');
+
+  const bars = Object.entries(CATS).map(([c, name]) => {
+    const rows = all.filter(i => i.category === c), tot = rows.length || 1;
+    const seg = STATUSES.map(s => { const n = rows.filter(i => i.status === s).length; return n ? `<i title="${s}: ${n}" style="--c:${STATUS_COLOR[s]};width:${n / tot * 100}%"></i>` : ''; }).join('');
+    return `<div class="bar-row"><span>${name.replace('外部 ICD · ', '外部·')}</span><div class="bar">${seg}</div><b>${rows.length}</b></div>`;
+  }).join('');
+  const legend = STATUSES.map(s => `<span class="badge b-${statusKey(s)}">${s}</span>`).join(' ');
+
+  // 外部界面矩陣（對口單位 × 主導方向 × 狀態）
+  const col = MX_COLS;
+  const cell = (rows, sts) => { const n = rows.filter(i => sts.includes(i.status)).length; return `<td class="${n ? '' : 'z'}">${n}</td>`; };
+  const mxRows = partners.map(p => {
+    const a = all.filter(i => i.category === 'ext_led' && i.party === p), b = all.filter(i => i.category === 'ext_party' && i.leader === p);
+    return `<tr><td>${esc(p)}</td>${col.map(([, s], k) => cell(a, s).replace('<td', k === 0 ? '<td style="border-left:2px solid #dde3ea"' : '<td')).join('')}${col.map(([, s], k) => cell(b, s).replace('<td', k === 0 ? '<td style="border-left:2px solid #dde3ea"' : '<td')).join('')}<td style="border-left:2px solid #dde3ea"><b>${a.length + b.length}</b></td></tr>`;
+  }).join('');
+  const mxHead = col.map(([l]) => `<th>${l}</th>`).join('');
+
   const pieSel = () => Object.keys(PIE_MODES).filter(k => (S.pieSel || []).includes(k));   // 依固定順序
   const stacked = () => S.pieDir === 'col' && pieSel().length >= 2;   // 上下並列僅在同一單位內有 2 個以上圓餅時才有意義
   const pieTiles = () => {
@@ -356,9 +408,6 @@ function viewDashboard(el) {
           <div class="pie-checks ${pieSel().length < 2 ? 'off' : ''}" id="pie-dir" role="radiogroup" aria-label="單位內圓餅並列方式"><span class="muted">單位內並列方式（2 個以上）：</span>${[['row', '左右並列'], ['col', '上下並列']].map(([k, l]) => `<label class="chk"><input type="radio" name="pie-dir" value="${k}" ${S.pieDir === k ? 'checked' : ''} ${pieSel().length < 2 ? 'disabled' : ''}>${l}</label>`).join('')}</div></div></div>
         <div class="pie-grid" id="pie-grid" style="${pieGridStyle()}">${pieTiles()}</div></div>` : '';
 
-  const revCnt = {}; all.forEach(i => { if (i.latest_revision != null) revCnt[i.latest_revision] = (revCnt[i.latest_revision] || 0) + 1; });
-  const ri = k => { const x = REV_ORDER.indexOf(k); return x < 0 ? 99 : x; };
-  const revKeys = Object.keys(revCnt).sort((a, b) => ri(a) - ri(b) || a.localeCompare(b));
   const revMax = Math.max(1, ...Object.values(revCnt));
   const revBars = revKeys.map(k => `<div class="bar-row"><span>${esc(k)}${REV_ORDER.includes(k) ? ' 版' : ''}</span><div class="bar"><i style="--c:#0b5cab;width:${revCnt[k] / revMax * 100}%"></i></div><b>${revCnt[k]}</b></div>`).join('') || '<p class="muted">尚無資料</p>';
 
