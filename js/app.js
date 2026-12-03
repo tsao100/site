@@ -312,12 +312,18 @@ async function exportDashboardPptx(btn, tplOverride) {
     const PptxGenJS = await loadPptxGen();
     let template = tplOverride || null;
     if (!template) { try { template = await loadTemplate(S.project.id); } catch (e) { template = null; console.warn('讀取簡報版面失敗，改用預設版面：', e); } }
-    const { pres, fileName } = window.PptxExport.build(dashModel(), {
+    const { pres, fileName, warnings } = window.PptxExport.build(dashModel(), {
       PptxGenJS, project: S.project, ME, pieSel: S.pieSel, STATUSES, STATUS_COLOR, PIE_MODES, REV_ORDER,
       assets: window.PPTX_ASSETS, template: template || undefined, today, fn: { partnerOf, splitTitle, dueOf, parseD, daysBetween },
     });
-    await pres.writeFile({ fileName, compression: true });   // 壓縮後檔案小很多
-    toast(`已匯出 ${fileName}`);
+    let buf = await pres.write({ outputType: 'arraybuffer', compression: true });
+    // 匯出後整理檔案結構（物件編號、內容類型宣告），降低 PowerPoint 要求修復或拒絕開啟的機率；整理失敗就用原檔
+    try { buf = await window.PptxExport.polish(await loadLib(JSZIP_URL, 'JSZip', '壓縮檔讀取元件'), buf); } catch (e) { console.warn('檔案整理略過：', e); }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' }));
+    a.download = fileName; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    toast(`已匯出 ${fileName}` + (warnings && warnings.length ? `（注意：${warnings.join('；')}）` : ''), !!(warnings && warnings.length));
   } catch (e) {
     toast('匯出失敗：' + (e.message || e), true);
   } finally { btn.disabled = false; btn.textContent = label; }

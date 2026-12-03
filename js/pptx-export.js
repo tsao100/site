@@ -12,6 +12,55 @@
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const mixHex = (h, w, k) => { const p = s => [0, 2, 4].map(i => parseInt(s.slice(i, i + 2), 16)), a = p(h), b = p(w); return a.map((v, i) => Math.round(v * (1 - k) + b[i] * k).toString(16).padStart(2, '0')).join('').toUpperCase(); };
 
+  // ---- 防呆：避免產生 PowerPoint 讀不了的檔案 ----
+  // XML 不允許的控制字元（從 Excel 匯入的資料偶爾會夾帶）會讓整個檔案無法開啟，一律移除。
+  const clean = x => {
+    if (typeof x === 'string') return x.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '').replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
+    if (Array.isArray(x)) return x.map(clean);
+    if (x && typeof x === 'object' && Object.getPrototypeOf(x) === Object.prototype) { const o = {}; Object.keys(x).forEach(k => { o[k] = clean(x[k]); }); return o; }
+    return x;
+  };
+  // 圖片：以內容判斷真正格式，只接受 PNG / JPEG / GIF（webp、bmp、svg 等寫進簡報會讓 PowerPoint 判定檔案損壞）
+  function normImage(d) {
+    if (typeof d !== 'string') return null;
+    const i = d.indexOf('base64,'); if (i < 0) return null;
+    const b = d.slice(i + 7);
+    const type = b.startsWith('iVBORw0KGgo') ? 'png' : b.startsWith('/9j/') ? 'jpeg' : b.startsWith('R0lGOD') ? 'gif' : null;
+    return type ? `image/${type};base64,${b}` : null;
+  }
+  function sanitizeTemplate(T0, warnings) {
+    const T = JSON.parse(JSON.stringify(T0)); let dropped = 0;
+    ['cover', 'content'].forEach(k => {
+      const part = T[k]; if (!part) return;
+      if (part.bg && part.bg.image) { const n = normImage(part.bg.image); if (n) part.bg.image = n; else { dropped++; part.bg = { color: 'FFFFFF' }; } }
+      part.objects = (part.objects || []).filter(o => { if (o.t !== 'image') return true; const n = normImage(o.data); if (n) { o.data = n; return true; } dropped++; return false; });
+    });
+    if (dropped) warnings.push(`版面中有 ${dropped} 張圖片格式不支援（例如 webp、svg），匯出時已略過；請到「簡報版面…」重新上傳該簡報以重新擷取`);
+    return T;
+  }
+  // 匯出後整理（需要 JSZip）：物件編號重編成不重複、移除資料夾項目與指向不存在檔案的內容類型宣告。
+  // pptxgenjs 的表格／頁碼物件編號可能與其他物件重複，部分 PowerPoint 版本會因此要求修復或拒絕開啟。
+  async function polish(JSZip, buf) {
+    const zin = await JSZip.loadAsync(buf), out = new JSZip();
+    const names = Object.keys(zin.files).filter(n => !zin.files[n].dir);
+    const have = new Set(names);
+    const first = '[Content_Types].xml';
+    for (const n of [first].concat(names.filter(x => x !== first))) {
+      if (!have.has(n)) continue;
+      if (n === first) {
+        let x = await zin.file(n).async('string');
+        x = x.replace(/<Override [^>]*PartName="([^"]+)"[^>]*\/>/g, (m, p) => (have.has(p.replace(/^\//, '')) ? m : ''));
+        out.file(n, x, { createFolders: false }); continue;
+      }
+      if (/^ppt\/(slides|slideLayouts|slideMasters)\/[^/]+\.xml$/.test(n)) {
+        let k = 1; const x = (await zin.file(n).async('string')).replace(/<p:cNvPr id="\d+"/g, () => `<p:cNvPr id="${k++}"`);
+        out.file(n, x, { createFolders: false }); continue;
+      }
+      out.file(n, await zin.file(n).async('uint8array'), { createFolders: false, binary: true });
+    }
+    return out.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE', mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' });
+  }
+
   // 內建預設版面：參考簡報（YT01 界面管理月會）的母片。其他專案可上傳自己的 .pptx 擷取版面取代。
   function defaultTemplate(assets) {
     return {
@@ -40,7 +89,8 @@
      template 省略時用內建預設版面（defaultTemplate）。 */
   function build(M, ctx) {
     const { PptxGenJS, project, ME, STATUSES, STATUS_COLOR, PIE_MODES, REV_ORDER, assets, fn, today } = ctx;
-    const T = ctx.template || defaultTemplate(assets);
+    const warnings = [];
+    const T = sanitizeTemplate(ctx.template || defaultTemplate(assets), warnings);
     const FONT = T.font || DEFAULT_FONT;
     const COL = Object.assign({ head: '4472C4', head2: '2F5597', band1: 'CFD5EA', band2: 'E9EBF5' }, T.colors || {});
     const BLUE = COL.head, BAND1 = COL.band1, BAND2 = COL.band2, TOTAL = mixHex(COL.head, 'FFFFFF', 0.6);
@@ -50,7 +100,7 @@
     const pres = new PptxGenJS();
     pres.defineLayout({ name: 'TPL', width: SW, height: SH });
     pres.layout = 'TPL';
-    pres.title = `${project.code || ''} 界面管理 ICD 作業進度`.trim();
+    pres.title = clean(`${project.code || ''} 界面管理 ICD 作業進度`.trim());
     pres.author = '界面管理系統';
     pres.theme = { headFontFace: FONT, bodyFontFace: FONT };
 
@@ -81,34 +131,35 @@
       const runs = t => (Array.isArray(t) ? t.map(r => (r && r.options ? Object.assign({}, r, { options: geo(r.options) }) : r)) : t);
       const rows = rs => rs.map(row => row.map(c => (c && c.options && typeof c.options.fontSize === 'number' ? Object.assign({}, c, { options: Object.assign({}, c.options, { fontSize: fz(c.options.fontSize) }) }) : c)));
       return {
-        addText: (t, o) => slide.addText(runs(t), geo(o)), addShape: (k, o) => slide.addShape(k, geo(o)),
-        addChart: (k, d, o) => slide.addChart(k, d, geo(o)), addTable: (r, o) => slide.addTable(rows(r), geo(o)),
+        addText: (t, o) => slide.addText(clean(runs(t)), clean(geo(o))), addShape: (k, o) => slide.addShape(k, clean(geo(o))),
+        addChart: (k, d, o) => slide.addChart(k, clean(d), clean(geo(o))), addTable: (r, o) => slide.addTable(clean(rows(r)), clean(geo(o))),
       };
     }
 
     // ---- 版面（layout）：封面、內容頁（背景、圖片、固定文字放進母片；形狀逐頁繪製以保留樣式） ----
-    const masterObjs = part => part.objects.filter(o => o.t === 'image' || o.t === 'text').map(o => (o.t === 'image'
+    const bgImg = (bg, W, H) => (bg && bg.image ? [{ image: { x: 0, y: 0, w: W, h: H, data: bg.image } }] : []);   // 背景圖當作最底層圖片（pptxgenjs 的 background 圖片一律存成 .png，格式不符時有風險）
+    const masterObjs = part => bgImg(part.bg, SW, SH).concat(part.objects.filter(o => o.t === 'image' || o.t === 'text').map(o => (o.t === 'image'
       ? { image: { x: o.x, y: o.y, w: o.w, h: o.h, data: o.data } }
-      : { text: { text: o.text, options: { x: o.x, y: o.y, w: o.w, h: o.h, fontFace: o.font || FONT, fontSize: o.size, bold: !!o.bold, color: o.color, align: o.align, valign: o.valign, margin: o.margin } } }));
-    const bgOf = bg => (bg && bg.image ? { data: bg.image } : { color: (bg && bg.color) || 'FFFFFF' });
+      : { text: { text: o.text, options: { x: o.x, y: o.y, w: o.w, h: o.h, fontFace: o.font || FONT, fontSize: o.size, bold: !!o.bold, color: o.color, align: o.align, valign: o.valign, margin: o.margin } } })));
+    const bgOf = bg => ({ color: (bg && !bg.image && bg.color) || 'FFFFFF' });
     const decorate = (slide, part) => part.objects.filter(o => o.t === 'shape').forEach(o => {
       const kind = pres.shapes[o.shape] || pres.shapes.RECTANGLE;
       const base = { x: o.x, y: o.y, w: o.w, h: o.h };
       if (o.rot) base.rotate = o.rot; if (o.flipH) base.flipH = true; if (o.flipV) base.flipV = true;
       const ln = o.line ? { color: o.line.color, width: o.line.pt } : { type: 'none' };
       if (o.shape === 'LINE') slide.addShape(kind, Object.assign(base, { line: ln }));
-      else if (o.text) slide.addText(o.text.text, Object.assign(base, { shape: kind, fill: o.fill ? { color: o.fill } : { type: 'none' }, line: ln, fontFace: o.text.font || FONT, fontSize: o.text.size, bold: !!o.text.bold, color: o.text.color, align: o.text.align, valign: o.text.valign, margin: o.text.margin, isTextBox: true }));
+      else if (o.text) slide.addText(clean(o.text.text), Object.assign(base, { shape: kind, fill: o.fill ? { color: o.fill } : { type: 'none' }, line: ln, fontFace: o.text.font || FONT, fontSize: o.text.size, bold: !!o.text.bold, color: o.text.color, align: o.text.align, valign: o.text.valign, margin: o.text.margin, isTextBox: true }));
       else slide.addShape(kind, Object.assign(base, { fill: o.fill ? { color: o.fill } : { type: 'none' }, line: ln }));
     });
     const CP = T.cover, CT = T.content, TT = CT.title || { x: 0.4, y: 0.1, w: SW - 3.2, h: 0.7, size: 28, bold: true, color: '000000', font: '', align: 'left', valign: 'middle' };
     const UP = Object.assign({ x: SW - 2.95, y: 0.3, w: 2.6, h: 0.37, size: 16, bold: true, color: '000000', align: 'right' }, T.update || {});
     const titleW = UP.x > TT.x && UP.x < TT.x + TT.w ? Math.max(2, UP.x - TT.x - 0.1) : TT.w;   // 標題框不要壓到「更新至」
-    pres.defineSlideMaster({ title: 'COVER', background: bgOf(CP.bg), objects: masterObjs(CP) });
+    pres.defineSlideMaster({ title: 'COVER', background: bgOf(CP.bg), objects: clean(masterObjs(CP)) });
     const contentMaster = {
       title: 'CONTENT',
       background: bgOf(CT.bg),
       objects: [
-        ...masterObjs(CT),
+        ...clean(masterObjs(CT)),
         { placeholder: { options: { name: 'title', type: 'title', x: TT.x, y: TT.y, w: titleW, h: TT.h, fontFace: TT.font || FONT, fontSize: TT.size, bold: !!TT.bold, color: TT.color, align: TT.align, valign: TT.valign, margin: 0 }, text: '' } },
         { text: { text: `更新至 ${upd}`, options: { x: UP.x, y: UP.y, w: UP.w, h: UP.h, fontFace: FONT, fontSize: UP.size, bold: !!UP.bold, color: UP.color, align: UP.align, valign: 'middle', margin: 0 } } },
       ],
@@ -121,7 +172,7 @@
     const content = title => {
       const raw = pres.addSlide({ masterName: 'CONTENT', sectionTitle: section });
       decorate(raw, CT);
-      raw.addText(title, { placeholder: 'title' });
+      raw.addText(clean(title), { placeholder: 'title' });
       return wrap(raw, bodyMap);
     };
     const sub = (s, text) => s.addText(text, { x: 0.33, y: 0.92, w: 11.7, h: 0.5, fontFace: FONT, fontSize: 24, bold: true, color: INK, valign: 'middle', margin: 0, isTextBox: true });
@@ -280,8 +331,8 @@
       { text: i.code }, { text: fn.splitTitle(i.title)[0] }, { text: fn.partnerOf(i) }, { text: i.status || '—' },
       { text: String(i.expected_end).replace(/-/g, '/') }, { text: `${fn.daysBetween(fn.parseD(i.expected_end), today)} 天` }], '未來 90 天沒有預計完成項目。');
 
-    const fileName = `${project.code || 'ICD'}_界面管理儀表板_${ymd(today).replace(/\//g, '')}.pptx`;
-    return { pres, fileName };
+    const fileName = clean(`${project.code || 'ICD'}_界面管理儀表板_${ymd(today).replace(/\//g, '')}.pptx`).replace(/[\\/:*?"<>|]/g, '_');
+    return { pres, fileName, warnings };
   }
-  return { build, defaultTemplate };
+  return { build, defaultTemplate, polish };
 });

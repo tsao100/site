@@ -262,7 +262,7 @@
             const sr = kid(bf, 'srcRect'), f = k => parseFloat(attr(sr, k, 0)) / 100000;
             const crop = sr ? { l: f('l'), t: f('t'), r: f('r'), b: f('b') } : null;
             if (xf.rot) note('圖片旋轉未保留');
-            const im = await imageFrom(kid(bf, 'blip'), rels, { crop, maxSide: 1600 });
+            const im = await imageFrom(kid(bf, 'blip'), rels, { crop, maxSide: 1600, aspect: xf.h ? xf.w / xf.h : 0 });
             if (im) objs.push({ t: 'image', data: im.data, x: xf.x, y: xf.y, w: xf.w, h: xf.h, avg: im.avg });
           } else if (n === 'graphicFrame') note('略過表格／圖表／SmartArt 物件');
         }
@@ -384,18 +384,32 @@
   }
 
   // ---------- 瀏覽器的圖片處理（裁切、縮小、取平均色） ----------
+  // 簡報只收 PNG / JPEG：其他格式（webp、bmp、gif、svg）一律轉成 PNG（有透明）或 JPEG，
+  // 否則匯出的 .pptx 會含有 PowerPoint 無法辨識的檔案而打不開。
   function browserTools() {
     const b64 = u8 => { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
+    async function rasterSvg(bytes, o) {
+      const url = URL.createObjectURL(new Blob([bytes], { type: 'image/svg+xml' }));
+      try {
+        const img = new Image();
+        await new Promise((res, rej) => { img.onload = res; img.onerror = () => rej(new Error('svg')); img.src = url; });
+        let w = img.naturalWidth, h = img.naturalHeight;
+        if (!w || !h) { w = 800; h = Math.max(1, Math.round(800 / (o.aspect || 2))); }
+        const k = Math.min(4, 1200 / Math.max(w, h)), cv = document.createElement('canvas');
+        cv.width = Math.max(1, Math.round(w * k)); cv.height = Math.max(1, Math.round(h * k));
+        cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+        return cv;
+      } finally { URL.revokeObjectURL(url); }
+    }
     return {
       async process(bytes, mime, o = {}) {
-        if (mime === 'image/svg+xml') return bytes.length > 400000 ? null : { data: 'image/svg+xml;base64,' + b64(bytes), avg: null };
-        const bmp = await createImageBitmap(new Blob([bytes], { type: mime }));
+        const src = mime === 'image/svg+xml' ? await rasterSvg(bytes, o) : await createImageBitmap(new Blob([bytes], { type: mime }));
         const c = o.crop || { l: 0, t: 0, r: 0, b: 0 };
-        const sx = Math.round(c.l * bmp.width), sy = Math.round(c.t * bmp.height);
-        const sw = Math.max(1, Math.round(bmp.width * (1 - c.l - c.r))), sh = Math.max(1, Math.round(bmp.height * (1 - c.t - c.b)));
+        const sx = Math.round(c.l * src.width), sy = Math.round(c.t * src.height);
+        const sw = Math.max(1, Math.round(src.width * (1 - c.l - c.r))), sh = Math.max(1, Math.round(src.height * (1 - c.t - c.b)));
         const k = Math.min(1, (o.maxSide || 1600) / Math.max(sw, sh)), dw = Math.max(1, Math.round(sw * k)), dh = Math.max(1, Math.round(sh * k));
         const cv = document.createElement('canvas'); cv.width = dw; cv.height = dh;
-        cv.getContext('2d').drawImage(bmp, sx, sy, sw, sh, 0, 0, dw, dh);
+        cv.getContext('2d').drawImage(src, sx, sy, sw, sh, 0, 0, dw, dh);
         const s = document.createElement('canvas'); s.width = s.height = 16;
         const sg = s.getContext('2d'); sg.drawImage(cv, 0, 0, 16, 16);
         const d = sg.getImageData(0, 0, 16, 16).data; let r = 0, g = 0, b = 0, n = 0, alpha = false;
@@ -406,12 +420,13 @@
           const aw = 240, ah = Math.max(2, Math.round(240 * dh / dw)), a = document.createElement('canvas'); a.width = aw; a.height = ah;
           const ag = a.getContext('2d'); ag.drawImage(cv, 0, 0, aw, ah);
           const px = ag.getImageData(0, 0, aw, ah).data, frac = [];
-          for (let y = 0; y < ah; y++) { let c = 0; for (let x = 0; x < aw; x++) { const i = (y * aw + x) * 4; if (px[i + 3] > 40 && (px[i] < 238 || px[i + 1] < 238 || px[i + 2] < 238)) c++; } frac.push(c / aw); }
+          for (let y = 0; y < ah; y++) { let cc = 0; for (let x = 0; x < aw; x++) { const i = (y * aw + x) * 4; if (px[i + 3] > 40 && (px[i] < 238 || px[i + 1] < 238 || px[i + 2] < 238)) cc++; } frac.push(cc / aw); }
           let head = 0; for (let y = 0; y < Math.floor(ah * 0.4); y++) if (frac[y] > 0.04) head = (y + 1) / ah;
           let foot = 1; for (let y = Math.floor(ah * 0.6); y < ah; y++) if (frac[y] > 0.04) { foot = y / ah; break; }
           extent = { top: Math.round(head * 1000) / 1000, bottom: Math.round(foot * 1000) / 1000 };
         }
-        if (!o.crop && k === 1 && bytes.length <= 400000 && mime !== 'image/bmp') return { data: `${mime};base64,${b64(bytes)}`, avg, extent };
+        // 原檔本來就是 PNG / JPEG、沒裁切、沒縮小、檔案不大：直接沿用，不重新壓縮
+        if ((mime === 'image/png' || mime === 'image/jpeg') && !o.crop && k === 1 && bytes.length <= 400000) return { data: `${mime};base64,${b64(bytes)}`, avg, extent };
         const out = alpha ? 'image/png' : 'image/jpeg';
         return { data: cv.toDataURL(out, 0.88).replace(/^data:/, ''), avg, extent };
       },
