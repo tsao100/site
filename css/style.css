@@ -107,3 +107,13 @@ td.num,th.num{text-align:center}.code{font-family:ui-monospace,Menlo,Consolas,mo
 
 /* 簡報版面設定 */
 .tpl-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px}.tpl-grid label{font-size:12px;color:var(--mut)}.tpl-grid input[type=color]{padding:2px;height:34px}
+
+/* 匯出 PowerPoint 的內容勾選 */
+.exp-toolbar{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;padding:10px 14px;margin-bottom:12px;background:#eaf2fb;border:1px solid #b9d3ee;border-radius:var(--radius);font-size:13px}
+.exp-toolbar .exp-tools{margin-left:auto;display:flex;gap:8px;align-items:center}
+.exp-head,.card h3.has-chk{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.exp-head{margin:2px 0 8px;font-size:13px;font-weight:600;color:var(--mut)}
+.exp-chk{display:inline-flex;flex-direction:row;align-items:center;gap:5px;font-size:12px;font-weight:500;color:var(--pri-d);padding:3px 10px;border:1px solid #b9d3ee;border-radius:99px;background:#fff;cursor:pointer;white-space:nowrap;user-select:none}
+.exp-chk input{width:auto;margin:0;accent-color:var(--pri)}
+.exp-chk:has(input:checked){background:#eaf2fb}
+@media print{.exp-toolbar,.exp-chk{display:none}}

@@ -86,10 +86,12 @@
   const chunk = (arr, n) => { const out = []; for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n)); return out; };
 
   /* M = dashModel() 的結果；ctx = { PptxGenJS, project, ME, pieSel, STATUSES, STATUS_COLOR, PIE_MODES, REV_ORDER, assets, template, fn, today }
-     template 省略時用內建預設版面（defaultTemplate）。 */
+     template 省略時用內建預設版面（defaultTemplate）。
+     include = { stats, category, revision, matrix, share, pies, overdue, soon }：各項是否納入簡報（省略＝全部納入）。 */
   function build(M, ctx) {
     const { PptxGenJS, project, ME, STATUSES, STATUS_COLOR, PIE_MODES, REV_ORDER, assets, fn, today } = ctx;
     const warnings = [];
+    const inc = Object.assign({ stats: true, category: true, revision: true, matrix: true, share: true, pies: true, overdue: true, soon: true }, ctx.include || {});
     const T = sanitizeTemplate(ctx.template || defaultTemplate(assets), warnings);
     const FONT = T.font || DEFAULT_FONT;
     const COL = Object.assign({ head: '4472C4', head2: '2F5597', band1: 'CFD5EA', band2: 'E9EBF5' }, T.colors || {});
@@ -167,9 +169,12 @@
     if (CT.number) contentMaster.slideNumber = { x: CT.number.x, y: CT.number.y, w: CT.number.w, h: CT.number.h, fontFace: CT.number.font || FONT, fontSize: CT.number.size, color: CT.number.color, align: CT.number.align };
     pres.defineSlideMaster(contentMaster);
 
-    let section = '';
-    const startSection = t => { section = t; pres.addSection({ title: t }); };
+    // 章節（section）延到真的建立第一張投影片時才加入，避免沒有投影片的空章節
+    let section = '', pendingSection = '';
+    const startSection = t => { pendingSection = t; };
+    const ensureSection = () => { if (pendingSection) { pres.addSection({ title: pendingSection }); section = pendingSection; pendingSection = ''; } };
     const content = title => {
+      ensureSection();
       const raw = pres.addSlide({ masterName: 'CONTENT', sectionTitle: section });
       decorate(raw, CT);
       raw.addText(clean(title), { placeholder: 'title' });
@@ -178,7 +183,7 @@
     const sub = (s, text) => s.addText(text, { x: 0.33, y: 0.92, w: 11.7, h: 0.5, fontFace: FONT, fontSize: 24, bold: true, color: INK, valign: 'middle', margin: 0, isTextBox: true });
 
     // ---- 封面 ----
-    startSection('封面');
+    startSection('封面'); ensureSection();
     const cvRaw = pres.addSlide({ masterName: 'COVER', sectionTitle: section });
     decorate(cvRaw, CP);
     const cv = wrap(cvRaw, coverMap), cvColor = CP.textColor || '000000';
@@ -189,45 +194,54 @@
     ], { x: 1.2, y: 3.8, w: 10.9, h: 1.7, fontFace: FONT, color: cvColor, align: 'center', valign: 'top', isTextBox: true });
     cv.addText(upd, { x: 11.76, y: 6.96, w: 1.33, h: 0.4, fontFace: FONT, fontSize: 14, color: cvColor, align: 'right', valign: 'middle', margin: 0, isTextBox: true });
 
-    // ---- 總覽：狀態統計＋類別分佈＋版次分佈 ----
-    startSection('總覽');
-    {
+    // ---- 總覽：狀態統計＋類別分佈＋版次分佈（依勾選項目排版） ----
+    if (inc.stats || inc.category || inc.revision) {
+      startSection('總覽');
       const s = content('ICD 作業進度 - 總覽');
-      const numColor = c => (({ '9CA3AF': '6B7280' })[String(c).replace('#', '').toUpperCase()] || String(c).replace('#', '').toUpperCase());
-      const cards = [{ l: 'ICD 總數', n: M.all.length, c: '0B5CAB' }]
-        .concat(STATUSES.map(st => ({ l: st, n: M.cnt(st), c: numColor(STATUS_COLOR[st]) })))
-        .concat({ l: '逾期待處理', n: M.overdue.length, c: 'C62828' });
-      const gap = 0.12, cw = (12.66 - gap * (cards.length - 1)) / cards.length;
-      cards.forEach((c, k) => {
-        s.addText([
-          { text: String(c.n), options: { fontSize: 32, bold: true, color: c.c, breakLine: true } },
-          { text: c.l, options: { fontSize: 12, color: INK } },
-        ], { shape: pres.shapes.ROUNDED_RECTANGLE, rectRadius: 0.08, fill: { color: 'F2F6FB' }, line: { color: LINE, width: 0.75 },
-          x: 0.33 + k * (cw + gap), y: 1.0, w: cw, h: 1.25, fontFace: FONT, align: 'center', valign: 'middle', margin: 2, isTextBox: true, objectName: `統計：${c.l}` });
-      });
-
-      const short = n => String(n).replace('外部 ICD · ', '外部·');
-      s.addChart(pres.charts.BAR, STATUSES.map((st, k) => ({ name: st, labels: M.catRows.map(r => short(r.name)), values: M.catRows.map(r => r.by[k]) })), {
-        x: 0.33, y: 2.45, w: 6.9, h: 4.1, barDir: 'bar', barGrouping: 'stacked', barGapWidthPct: 45,
-        chartColors: STATUSES.map(st => pc(STATUS_COLOR[st])),
-        showTitle: true, title: '各類別狀態分佈', titleFontFace: FONT, titleFontSize: 16, titleColor: INK,
-        showLegend: true, legendPos: 'b', legendFontFace: FONT, legendFontSize: 11, legendColor: INK,
-        showValue: true, dataLabelFormatCode: '[<3]"";#,##0', dataLabelPosition: 'ctr', dataLabelColor: 'FFFFFF', dataLabelFontFace: FONT, dataLabelFontSize: 12, dataLabelFontBold: true,
-        catAxisOrientation: 'maxMin', catAxisLabelFontFace: FONT, catAxisLabelFontSize: 12, catAxisLabelColor: INK,
-        valAxisHidden: true, valGridLine: { style: 'none' }, catGridLine: { style: 'none' },
-      });
-      s.addChart(pres.charts.BAR, [{ name: 'ICD 數量', labels: M.revKeys.map(k => (REV_ORDER.includes(k) ? `${k} 版` : String(k))), values: M.revKeys.map(k => M.revCnt[k]) }], {
-        x: 7.4, y: 2.45, w: 5.59, h: 4.1, barDir: 'col', barGapWidthPct: 40, chartColors: ['4472C4'],
-        showTitle: true, title: '最新進版版次分佈', titleFontFace: FONT, titleFontSize: 16, titleColor: INK, showLegend: false,
-        showValue: true, dataLabelPosition: 'outEnd', dataLabelColor: INK, dataLabelFontFace: FONT, dataLabelFontSize: 12,
-        catAxisLabelFontFace: FONT, catAxisLabelFontSize: 12, catAxisLabelColor: INK,
-        valAxisLabelFontFace: FONT, valAxisLabelFontSize: 11, valAxisLabelColor: MUTED, valGridLine: { color: 'E5E7EB', size: 0.5 }, catGridLine: { style: 'none' },
-      });
+      const charts = [inc.category && 'category', inc.revision && 'revision'].filter(Boolean);
+      if (inc.stats) {
+        const big = !charts.length;   // 只勾統計卡時放大
+        const numColor = c => (({ '9CA3AF': '6B7280' })[String(c).replace('#', '').toUpperCase()] || String(c).replace('#', '').toUpperCase());
+        const cards = [{ l: 'ICD 總數', n: M.all.length, c: '0B5CAB' }]
+          .concat(STATUSES.map(st => ({ l: st, n: M.cnt(st), c: numColor(STATUS_COLOR[st]) })))
+          .concat({ l: '逾期待處理', n: M.overdue.length, c: 'C62828' });
+        const gap = 0.12, cw = (12.66 - gap * (cards.length - 1)) / cards.length;
+        cards.forEach((c, k) => {
+          s.addText([
+            { text: String(c.n), options: { fontSize: big ? 44 : 32, bold: true, color: c.c, breakLine: true } },
+            { text: c.l, options: { fontSize: big ? 14 : 12, color: INK } },
+          ], { shape: pres.shapes.ROUNDED_RECTANGLE, rectRadius: 0.08, fill: { color: 'F2F6FB' }, line: { color: LINE, width: 0.75 },
+            x: 0.33 + k * (cw + gap), y: big ? 1.7 : 1.0, w: cw, h: big ? 2.4 : 1.25, fontFace: FONT, align: 'center', valign: 'middle', margin: 2, isTextBox: true, objectName: `統計：${c.l}` });
+        });
+      }
+      const cy0 = inc.stats ? 2.45 : 1.0, chH = inc.stats ? 4.1 : 5.55;
+      const slot = k => (charts.length === 2 ? (k === 'category' ? { x: 0.33, w: 6.9 } : { x: 7.4, w: 5.59 }) : { x: 0.33, w: 12.66 });
+      if (inc.category) {
+        const short = n => String(n).replace('外部 ICD · ', '外部·');
+        s.addChart(pres.charts.BAR, STATUSES.map((st, k) => ({ name: st, labels: M.catRows.map(r => short(r.name)), values: M.catRows.map(r => r.by[k]) })), {
+          x: slot('category').x, y: cy0, w: slot('category').w, h: chH, barDir: 'bar', barGrouping: 'stacked', barGapWidthPct: 45,
+          chartColors: STATUSES.map(st => pc(STATUS_COLOR[st])),
+          showTitle: true, title: '各類別狀態分佈', titleFontFace: FONT, titleFontSize: 16, titleColor: INK,
+          showLegend: true, legendPos: 'b', legendFontFace: FONT, legendFontSize: 11, legendColor: INK,
+          showValue: true, dataLabelFormatCode: '[<3]"";#,##0', dataLabelPosition: 'ctr', dataLabelColor: 'FFFFFF', dataLabelFontFace: FONT, dataLabelFontSize: 12, dataLabelFontBold: true,
+          catAxisOrientation: 'maxMin', catAxisLabelFontFace: FONT, catAxisLabelFontSize: 12, catAxisLabelColor: INK,
+          valAxisHidden: true, valGridLine: { style: 'none' }, catGridLine: { style: 'none' },
+        });
+      }
+      if (inc.revision) {
+        s.addChart(pres.charts.BAR, [{ name: 'ICD 數量', labels: M.revKeys.map(k => (REV_ORDER.includes(k) ? `${k} 版` : String(k))), values: M.revKeys.map(k => M.revCnt[k]) }], {
+          x: slot('revision').x, y: cy0, w: slot('revision').w, h: chH, barDir: 'col', barGapWidthPct: 40, chartColors: ['4472C4'],
+          showTitle: true, title: '最新進版版次分佈', titleFontFace: FONT, titleFontSize: 16, titleColor: INK, showLegend: false,
+          showValue: true, dataLabelPosition: 'outEnd', dataLabelColor: INK, dataLabelFontFace: FONT, dataLabelFontSize: 12,
+          catAxisLabelFontFace: FONT, catAxisLabelFontSize: 12, catAxisLabelColor: INK,
+          valAxisLabelFontFace: FONT, valAxisLabelFontSize: 11, valAxisLabelColor: MUTED, valGridLine: { color: 'E5E7EB', size: 0.5 }, catGridLine: { style: 'none' },
+        });
+      }
     }
 
     // ---- 外部界面矩陣表 ----
-    startSection('界面矩陣');
-    {
+    if (inc.matrix) {
+      startSection('界面矩陣');
       const s = content(`ICD 作業進度 - ${ME} 界面矩陣表`);
       sub(s, '界面矩陣表');
       const H = (text, o = {}) => ({ text, options: Object.assign({ bold: true, color: 'FFFFFF', fill: { color: BLUE }, align: 'center', valign: 'middle', fontFace: FONT, fontSize: 13 }, o) });
@@ -253,7 +267,7 @@
     }
 
     // ---- 各對口單位圓餅圖 ----
-    startSection('對口單位');
+    if (inc.share || (inc.pies && pieSel.length)) startSection('對口單位');
     const labelOf = (sl, ttl, withN) => ({ name: ttl || '數量', labels: sl.map(z => (withN ? `${z.label} ${z.n}` : z.label)), values: sl.map(z => z.n) });
     const pie = (s, sl, x, y, w, h, title, o = {}) => {
       const live = sl.filter(z => z.n > 0);
@@ -266,7 +280,7 @@
         objectName: o.objectName || title,
       }, o));
     };
-    {
+    if (inc.share) {
       // (1) 各單位 ICD 數量佔比
       const s = content('對口單位 ICD 數量佔比');
       const tot = M.shareSlices.reduce((a, z) => a + z.n, 0);
@@ -281,7 +295,7 @@
       const rh = Math.min(0.4, 4.9 / rows.length);
       s.addTable(rows, { x: 7.3, y: 1.55, w: 5.69, colW: [2.4, 1.6, 1.69], rowH: rh, border: { type: 'solid', pt: 1, color: 'FFFFFF' }, objectName: '對口單位 ICD 數量表' });
     }
-    if (pieSel.length) {
+    if (inc.pies && pieSel.length) {
       // (2) 每個對口單位：依儀表板勾選的項目並列
       const k = pieSel.length;
       const cols = k === 1 ? 3 : k === 2 ? 2 : 1, rowsN = 2, per = cols * rowsN;
@@ -302,7 +316,7 @@
     }
 
     // ---- 逾期待處理／90 天內預計完成 ----
-    startSection('待辦清單');
+    if (inc.overdue || inc.soon) startSection('待辦清單');
     const listSlides = (title, rows, headers, widths, rowFn, emptyText) => {
       if (!rows.length) {
         const s = content(title); sub(s, '共 0 項');
@@ -322,12 +336,12 @@
       });
     };
     const COLW = [1.9, 5.3, 1.1, 1.6, 1.5, 1.26];
-    listSlides('逾期待處理', M.overdue, ['ICD 編碼', '名稱', '對口單位', '狀態', '應回覆日', '逾期'], COLW, i => {
+    if (inc.overdue) listSlides('逾期待處理', M.overdue, ['ICD 編碼', '名稱', '對口單位', '狀態', '應回覆日', '逾期'], COLW, i => {
       const d = fn.dueOf(i);
       return [{ text: i.code }, { text: fn.splitTitle(i.title)[0] }, { text: fn.partnerOf(i) }, { text: i.status || '—' },
         { text: d ? d.replace(/-/g, '/') : '—', o: { color: 'C00000' } }, { text: d ? `${fn.daysBetween(today, fn.parseD(d))} 天` : '逾期回覆', o: { color: 'C00000', bold: true } }];
     }, '本次無。');
-    listSlides('90 天內預計完成', M.soon, ['ICD 編碼', '名稱', '對口單位', '狀態', '預計完成日', '剩餘'], COLW, i => [
+    if (inc.soon) listSlides('90 天內預計完成', M.soon, ['ICD 編碼', '名稱', '對口單位', '狀態', '預計完成日', '剩餘'], COLW, i => [
       { text: i.code }, { text: fn.splitTitle(i.title)[0] }, { text: fn.partnerOf(i) }, { text: i.status || '—' },
       { text: String(i.expected_end).replace(/-/g, '/') }, { text: `${fn.daysBetween(fn.parseD(i.expected_end), today)} 天` }], '未來 90 天沒有預計完成項目。');
 

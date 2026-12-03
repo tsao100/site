@@ -305,6 +305,8 @@ async function loadTemplate(projectId, force) {
   return (S.tpl[projectId] = data ? data.template : null);
 }
 async function exportDashboardPptx(btn, tplOverride) {
+  const include = Object.fromEntries(EXP_ITEMS.map(([k]) => [k, expOn(k)]));
+  if (!Object.values(include).some(Boolean)) return toast('請先在儀表板勾選至少一項要納入簡報的內容', true);
   const label = btn.textContent;
   btn.disabled = true; btn.textContent = '產生中…';
   try {
@@ -314,7 +316,7 @@ async function exportDashboardPptx(btn, tplOverride) {
     if (!template) { try { template = await loadTemplate(S.project.id); } catch (e) { template = null; console.warn('讀取簡報版面失敗，改用預設版面：', e); } }
     const { pres, fileName, warnings } = window.PptxExport.build(dashModel(), {
       PptxGenJS, project: S.project, ME, pieSel: S.pieSel, STATUSES, STATUS_COLOR, PIE_MODES, REV_ORDER,
-      assets: window.PPTX_ASSETS, template: template || undefined, today, fn: { partnerOf, splitTitle, dueOf, parseD, daysBetween },
+      assets: window.PPTX_ASSETS, template: template || undefined, include, today, fn: { partnerOf, splitTitle, dueOf, parseD, daysBetween },
     });
     let buf = await pres.write({ outputType: 'arraybuffer', compression: true });
     // 匯出後整理檔案結構（物件編號、內容類型宣告），降低 PowerPoint 要求修復或拒絕開啟的機率；整理失敗就用原檔
@@ -454,6 +456,21 @@ async function openTemplateDialog() {
 }
 
 // ---------- 總覽 ----------
+// ---------- 匯出 PowerPoint 的內容勾選 ----------
+// 儀表板每個區塊都有「納入簡報」勾選框；匯出 PowerPoint 時只輸出勾選的項目（封面一律包含）。
+const EXP_ITEMS = [['stats', '狀態統計'], ['category', '各類別狀態分佈'], ['revision', '最新進版版次分佈'], ['matrix', '外部界面矩陣'],
+  ['share', '對口單位數量佔比'], ['pies', '各對口單位圓餅圖'], ['overdue', '逾期待處理'], ['soon', '90 天內預計完成']];
+function loadExpSel() {
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem('icd_export_sel') || '{}') || {}; } catch (e) { saved = {}; }
+  return Object.fromEntries(EXP_ITEMS.map(([k]) => [k, saved[k] !== false]));   // 沒存過＝全部納入
+}
+function saveExpSel() { try { localStorage.setItem('icd_export_sel', JSON.stringify(S.expSel)); } catch (e) { /* 無痕模式等：忽略 */ } }
+S.expSel = loadExpSel();
+const expOn = k => S.expSel[k] !== false;
+const expChk = k => `<label class="exp-chk" title="勾選＝匯出 PowerPoint 時納入這個項目"><input type="checkbox" data-exp="${k}" ${expOn(k) ? 'checked' : ''}>納入簡報</label>`;
+const expToolbar = () => `<div class="exp-toolbar"><b>匯出 PowerPoint 的內容</b><span class="muted">勾選要納入簡報的項目（封面一律包含）；各區塊右側的「納入簡報」也可個別調整</span><span class="exp-tools"><button type="button" class="btn small" data-exp-all="1">全選</button><button type="button" class="btn small" data-exp-all="0">全不選</button><span id="exp-count" class="muted"></span></span></div>`;
+
 // ---------- 儀表板資料（畫面與 PowerPoint 匯出共用，兩邊數字一定一致） ----------
 const MX_COLS = [['O', ['OPEN']], ['I', ['IN PROGRESS', 'WAIT SIGN']], ['S', ['SIGNED']], ['P', ['PENDING']], ['F', ['FROZEN']]];
 const PIE_MODES = { status: '狀態', rev: '最新版次', reply: '回覆情形', dir: '主導／從屬' };
@@ -546,8 +563,9 @@ function viewDashboard(el) {
   if (S.pieDir !== 'col') S.pieDir = 'row';
   const piesCard = pOrder.length ? `
       <div class="card" style="grid-column:1/-1"><h3>各對口單位圓餅圖</h3>
+        <div class="exp-head" style="margin:0 0 8px"><span>各對口單位 ICD 數量佔比</span>${expChk('share')}</div>
         <div class="pie-share"><div>${pieSVG(shareSlices, 160)}</div><div style="flex:1;min-width:220px"><div class="muted" style="margin-bottom:6px">各對口單位 ICD 數量佔比（外部 ICD，共 ${shareSlices.reduce((a, x) => a + x.n, 0)} 筆）</div>${pieLegend(shareSlices)}</div></div>
-        <div class="pie-head"><span class="muted">各對口單位圓餅圖（外部 ICD，主導＋從屬合計）— 勾選要並列顯示的項目：</span>
+        <div class="pie-head"><div class="exp-head" style="margin:0;width:100%"><span>各對口單位圓餅圖</span>${expChk('pies')}</div><span class="muted">各對口單位圓餅圖（外部 ICD，主導＋從屬合計）— 勾選要並列顯示的項目：</span>
           <div class="pie-ctrl"><div class="pie-checks" id="pie-checks">${Object.entries(PIE_MODES).map(([k, l]) => `<label class="chk"><input type="checkbox" data-mode="${k}" ${S.pieSel.includes(k) ? 'checked' : ''}>${l}</label>`).join('')}</div>
           <div class="pie-checks ${pieSel().length < 2 ? 'off' : ''}" id="pie-dir" role="radiogroup" aria-label="單位內圓餅並列方式"><span class="muted">單位內並列方式（2 個以上）：</span>${[['row', '左右並列'], ['col', '上下並列']].map(([k, l]) => `<label class="chk"><input type="radio" name="pie-dir" value="${k}" ${S.pieDir === k ? 'checked' : ''} ${pieSel().length < 2 ? 'disabled' : ''}>${l}</label>`).join('')}</div></div></div>
         <div class="pie-grid" id="pie-grid" style="${pieGridStyle()}">${pieTiles()}</div></div>` : '';
@@ -559,14 +577,16 @@ function viewDashboard(el) {
     `<tr class="clickable" data-open="${i.id}"><td class="code">${esc(i.code)}</td><td>${esc(splitTitle(i.title)[0])}</td><td>${badge(i.status)}</td><td>${dateFn(i)}</td></tr>`).join('')}</tbody></table></div>${rows.length > 12 ? `<p class="muted">另有 ${rows.length - 12} 筆…</p>` : ''}` : `<p class="muted">${empty}</p>`;
 
   el.innerHTML = `
+    ${expToolbar()}
+    <div class="exp-head"><span>狀態統計</span>${expChk('stats')}</div>
     <div class="grid g-cards">${stats}</div>
     <div class="grid g-2" style="margin-top:14px">
-      <div class="card"><h3>各類別狀態分佈</h3>${bars}<div style="margin-top:10px">${legend}</div></div>
-      <div class="card"><h3>最新進版版次分佈</h3>${revBars}</div>
-      <div class="card" style="grid-column:1/-1"><h3>外部界面矩陣（O 開啟 · I 進行中 · S 已簽署 · P 待啟動 · F 凍結）</h3>
+      <div class="card"><h3 class="has-chk"><span>各類別狀態分佈</span>${expChk('category')}</h3>${bars}<div style="margin-top:10px">${legend}</div></div>
+      <div class="card"><h3 class="has-chk"><span>最新進版版次分佈</span>${expChk('revision')}</h3>${revBars}</div>
+      <div class="card" style="grid-column:1/-1"><h3 class="has-chk"><span>外部界面矩陣（O 開啟 · I 進行中 · S 已簽署 · P 待啟動 · F 凍結）</span>${expChk('matrix')}</h3>
         <div class="tbl-wrap"><table class="mx"><thead><tr><th rowspan="2">對口單位</th><th colspan="5" style="border-left:2px solid #dde3ea">${esc(ME)} 主導</th><th colspan="5" style="border-left:2px solid #dde3ea">對方主導（${esc(ME)} 從屬）</th><th rowspan="2" style="border-left:2px solid #dde3ea">合計</th></tr><tr>${mxHead}${mxHead}</tr></thead><tbody>${mxRows}</tbody></table></div></div>${piesCard}
-      <div class="card"><h3>逾期待處理（${overdue.length}）</h3>${list(overdue, i => { const d = dueOf(i); return d ? `${d}<br><span class="tag warn">逾 ${daysBetween(today, parseD(d))} 天</span>` : '<span class="tag warn">逾期回覆</span>'; }, '目前沒有逾期項目 🎉')}</div>
-      <div class="card"><h3>90 天內預計完成（${soon.length}）</h3>${list(soon, i => `${i.expected_end}<br><span class="tag">剩 ${daysBetween(parseD(i.expected_end), today)} 天</span>`, '未來 90 天沒有預計完成項目')}</div>
+      <div class="card"><h3 class="has-chk"><span>逾期待處理（${overdue.length}）</span>${expChk('overdue')}</h3>${list(overdue, i => { const d = dueOf(i); return d ? `${d}<br><span class="tag warn">逾 ${daysBetween(today, parseD(d))} 天</span>` : '<span class="tag warn">逾期回覆</span>'; }, '目前沒有逾期項目 🎉')}</div>
+      <div class="card"><h3 class="has-chk"><span>90 天內預計完成（${soon.length}）</span>${expChk('soon')}</h3>${list(soon, i => `${i.expected_end}<br><span class="tag">剩 ${daysBetween(parseD(i.expected_end), today)} 天</span>`, '未來 90 天沒有預計完成項目')}</div>
     </div>`;
   const redrawPies = () => {
     const multi = pieSel().length >= 2;
@@ -575,6 +595,15 @@ function viewDashboard(el) {
   };
   $('#pie-checks')?.addEventListener('change', () => { S.pieSel = $$('#pie-checks input:checked').map(x => x.dataset.mode); redrawPies(); });
   $('#pie-dir')?.addEventListener('change', e => { if (e.target.name === 'pie-dir') { S.pieDir = e.target.value === 'col' ? 'col' : 'row'; redrawPies(); } });
+  // 匯出內容勾選：各區塊的勾選框、全選／全不選、已選項數
+  const syncExp = () => {
+    const n = EXP_ITEMS.filter(([k]) => expOn(k)).length;
+    $('#exp-count').textContent = `已選 ${n}／${EXP_ITEMS.length} 項`;
+    $$('input[data-exp]', el).forEach(x => { x.checked = expOn(x.dataset.exp); });
+  };
+  el.onchange = e => { const x = e.target.closest && e.target.closest('input[data-exp]'); if (!x) return; S.expSel[x.dataset.exp] = x.checked; saveExpSel(); syncExp(); };
+  el.onclick = e => { const b = e.target.closest && e.target.closest('[data-exp-all]'); if (!b) return; EXP_ITEMS.forEach(([k]) => { S.expSel[k] = b.dataset.expAll === '1'; }); saveExpSel(); syncExp(); };
+  syncExp();
 }
 
 // ---------- ICD 列表 ----------
