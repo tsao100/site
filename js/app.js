@@ -243,6 +243,7 @@ function route() {
     $('#page-title').textContent = PAGES.dashboard; viewDashboard(view);
     $('#page-actions').innerHTML = '<button class="btn" id="btn-pptx" title="把目前儀表板內容匯出成 PowerPoint">匯出 PowerPoint</button>';
     $('#btn-pptx').onclick = e => exportDashboardPptx(e.currentTarget);
+    if (canEdit()) { $('#page-actions').insertAdjacentHTML('beforeend', ' <button class="btn" id="btn-tpl" title="上傳 .pptx 擷取此專案的簡報版面">簡報版面…</button>'); $('#btn-tpl').onclick = openTemplateDialog; }
   }
   else if (p === 'icds') { const cat = CATS[arg] ? arg : 'ext_led'; $('#page-title').textContent = CATS[cat]; viewList(view, cat); }
   else if (p === 'log') { $('#page-title').textContent = PAGES.log; viewLog(view); }
@@ -280,33 +281,170 @@ function pieLegend(slices) {
 // ---------- 匯出 PowerPoint ----------
 // pptxgenjs 只在按下「匯出 PowerPoint」時才從 CDN 載入（固定版本），平常不影響載入速度
 const PPTXGEN_URL = 'https://cdn.jsdelivr.net/npm/pptxgenjs@4.0.1/dist/pptxgen.bundle.js';
-let pptxLoading = null;
-function loadPptxGen() {
-  if (window.PptxGenJS) return Promise.resolve(window.PptxGenJS);
-  if (!pptxLoading) pptxLoading = new Promise((res, rej) => {
+const JSZIP_URL = 'https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js';
+const libLoading = {};
+function loadLib(url, globalName, label) {
+  if (window[globalName]) return Promise.resolve(window[globalName]);
+  if (!libLoading[url]) libLoading[url] = new Promise((res, rej) => {
     const el = document.createElement('script');
-    el.src = PPTXGEN_URL;
-    el.onload = () => (window.PptxGenJS ? res(window.PptxGenJS) : rej(new Error('元件載入後無法使用')));
-    el.onerror = () => rej(new Error('無法載入 PowerPoint 產生元件，請確認網路可連線 cdn.jsdelivr.net'));
+    el.src = url;
+    el.onload = () => (window[globalName] ? res(window[globalName]) : rej(new Error(label + ' 載入後無法使用')));
+    el.onerror = () => rej(new Error(`無法載入${label}，請確認網路可連線 cdn.jsdelivr.net`));
     document.head.appendChild(el);
-  }).catch(e => { pptxLoading = null; throw e; });
-  return pptxLoading;
+  }).catch(e => { delete libLoading[url]; throw e; });
+  return libLoading[url];
 }
-async function exportDashboardPptx(btn) {
+const loadPptxGen = () => loadLib(PPTXGEN_URL, 'PptxGenJS', 'PowerPoint 產生元件');
+
+// 每個專案各自的簡報版面（由上傳的 .pptx 擷取，存在 project_templates）；沒有就用內建預設版面
+S.tpl = {};
+async function loadTemplate(projectId, force) {
+  if (!force && projectId in S.tpl) return S.tpl[projectId];
+  const { data, error } = await S.sb.from('project_templates').select('template').eq('project_id', projectId).maybeSingle();
+  if (error) throw error;
+  return (S.tpl[projectId] = data ? data.template : null);
+}
+async function exportDashboardPptx(btn, tplOverride) {
   const label = btn.textContent;
   btn.disabled = true; btn.textContent = '產生中…';
   try {
     if (!window.PptxExport || !window.PPTX_ASSETS) throw new Error('匯出模組未載入');
     const PptxGenJS = await loadPptxGen();
+    let template = tplOverride || null;
+    if (!template) { try { template = await loadTemplate(S.project.id); } catch (e) { template = null; console.warn('讀取簡報版面失敗，改用預設版面：', e); } }
     const { pres, fileName } = window.PptxExport.build(dashModel(), {
       PptxGenJS, project: S.project, ME, pieSel: S.pieSel, STATUSES, STATUS_COLOR, PIE_MODES, REV_ORDER,
-      assets: window.PPTX_ASSETS, today, fn: { partnerOf, splitTitle, dueOf, parseD, daysBetween },
+      assets: window.PPTX_ASSETS, template: template || undefined, today, fn: { partnerOf, splitTitle, dueOf, parseD, daysBetween },
     });
     await pres.writeFile({ fileName, compression: true });   // 壓縮後檔案小很多
     toast(`已匯出 ${fileName}`);
   } catch (e) {
     toast('匯出失敗：' + (e.message || e), true);
   } finally { btn.disabled = false; btn.textContent = label; }
+}
+
+// ---------- 簡報版面設定（上傳 .pptx 擷取版面／調整版面） ----------
+const TPL_NUM = (v, d = 0) => (Number.isFinite(+v) ? +v : d);
+function tplFill(t) {   // 補齊欄位，讓表單一定有值可編輯
+  const w = t.slide.w, h = t.slide.h;
+  t.colors = Object.assign({ head: '4472C4', head2: '2F5597', band1: 'CFD5EA', band2: 'E9EBF5' }, t.colors || {});
+  t.body = t.body || { x: 0.35, y: 1.0, w: +(w - 0.7).toFixed(2), h: +(h - 1.6).toFixed(2) };
+  t.update = Object.assign({ x: +(w - 2.95).toFixed(2), y: 0.3, w: 2.6, h: 0.37, size: 16, bold: true, color: '000000', align: 'right' }, t.update || {});
+  t.content.title = t.content.title || { x: 0.4, y: 0.1, w: +(w - 3.2).toFixed(2), h: 0.7, size: 28, bold: true, color: '000000', font: '', align: 'left', valign: 'middle' };
+  return t;
+}
+function tplPreview(t, which) {   // 版面縮圖（形狀以近似方式繪出；虛線框＝標題／內容區／頁碼／更新日期的位置）
+  const W = t.slide.w, H = t.slide.h, part = t[which], out = [];
+  const bg = part.bg || {};
+  out.push(bg.image ? `<image href="data:${bg.image}" x="0" y="0" width="${W}" height="${H}" preserveAspectRatio="none"/>` : `<rect width="${W}" height="${H}" fill="#${bg.color || 'FFFFFF'}"/>`);
+  (part.objects || []).forEach(o => {
+    if (o.t === 'image') out.push(`<image href="data:${o.data}" x="${o.x}" y="${o.y}" width="${o.w}" height="${o.h}" preserveAspectRatio="none"/>`);
+    else if (o.t === 'shape') {
+      const st = `fill="${o.fill ? '#' + o.fill : 'none'}" stroke="${o.line ? '#' + o.line.color : 'none'}" stroke-width="${o.line ? o.line.pt / 72 : 0}"`;
+      if (o.shape === 'LINE') out.push(`<line x1="${o.x}" y1="${o.y}" x2="${o.x + o.w}" y2="${o.y + o.h}" ${st.replace('fill="none"', '')}/>`);
+      else if (o.shape === 'OVAL') out.push(`<ellipse cx="${o.x + o.w / 2}" cy="${o.y + o.h / 2}" rx="${o.w / 2}" ry="${o.h / 2}" ${st}/>`);
+      else out.push(`<rect x="${o.x}" y="${o.y}" width="${o.w}" height="${o.h}" rx="${o.shape === 'ROUNDED_RECTANGLE' ? Math.min(o.w, o.h) * 0.15 : 0}" ${st}/>`);
+    } else if (o.t === 'text') out.push(`<text x="${o.align === 'right' ? o.x + o.w : o.align === 'center' ? o.x + o.w / 2 : o.x}" y="${o.y + o.h / 2}" font-size="${(o.size || 12) / 72}" fill="#${o.color}" text-anchor="${o.align === 'right' ? 'end' : o.align === 'center' ? 'middle' : 'start'}" dominant-baseline="middle">${esc(String(o.text).split('\n')[0])}</text>`);
+  });
+  const box = (b, label, color, fs) => `<rect x="${b.x}" y="${b.y}" width="${b.w}" height="${b.h}" fill="none" stroke="${color}" stroke-width="0.012" stroke-dasharray="0.06 0.04"/>${label ? `<text x="${b.x + 0.06}" y="${b.y + b.h / 2}" font-size="${fs}" fill="${color}" dominant-baseline="middle">${label}</text>` : ''}`;
+  if (which === 'content') {
+    const tt = t.content.title;
+    out.push(`<text x="${tt.align === 'right' ? tt.x + tt.w : tt.align === 'center' ? tt.x + tt.w / 2 : tt.x}" y="${tt.y + tt.h / 2}" font-size="${tt.size / 72}" font-weight="${tt.bold ? 700 : 400}" fill="#${tt.color}" text-anchor="${tt.align === 'right' ? 'end' : tt.align === 'center' ? 'middle' : 'start'}" dominant-baseline="middle">標題文字</text>`);
+    out.push(box(tt, '', '#d97706'));
+    out.push(`<text x="${t.update.x + t.update.w}" y="${t.update.y + t.update.h / 2}" font-size="${t.update.size / 72}" font-weight="700" fill="#${t.update.color}" text-anchor="end" dominant-baseline="middle">更新至 115/12/2</text>`);
+    out.push(box(t.body, '內容區', '#15803d', 0.16));
+    if (t.content.number) { const n = t.content.number; out.push(`<text x="${n.x + n.w}" y="${n.y + n.h / 2}" font-size="${n.size / 72}" fill="#${n.color}" text-anchor="end" dominant-baseline="middle">2</text>`); out.push(box(n, '', '#7c3aed')); }
+  } else {
+    const c = t.cover.textColor || '000000';
+    out.push(`<text x="${W / 2}" y="${H * 0.36}" font-size="${0.3 * W / 13.33}" font-weight="700" fill="#${c}" text-anchor="middle">專案名稱</text><text x="${W / 2}" y="${H * 0.5}" font-size="${0.42 * W / 13.33}" font-weight="700" fill="#${c}" text-anchor="middle">界面管理 ICD 作業進度報告</text>`);
+  }
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;border:1px solid #d5dbe2;border-radius:6px;background:#fff;display:block" xmlns="http://www.w3.org/2000/svg" font-family="sans-serif">${out.join('')}</svg>`;
+}
+async function openTemplateDialog() {
+  if (!S.project || !canEdit()) return;
+  const pid = S.project.id;
+  let saved = null, loadErr = '';
+  try { saved = await loadTemplate(pid, true); } catch (e) { loadErr = /project_templates|schema cache|does not exist/i.test(e.message || '') ? '資料庫尚未建立簡報版面資料表：請先在 Supabase SQL Editor 執行 supabase/migrate_project_templates.sql。' : errMsg(e); }
+  const base = window.PptxExport.defaultTemplate(window.PPTX_ASSETS);
+  const st = { tpl: tplFill(JSON.parse(JSON.stringify(saved || base))), pkg: null, sel: null, dirty: false };
+  const NUM = [['標題 X', 'content.title.x'], ['標題 Y', 'content.title.y'], ['標題 寬', 'content.title.w'], ['標題 高', 'content.title.h'], ['標題 字級', 'content.title.size'],
+    ['內容區 X', 'body.x'], ['內容區 Y', 'body.y'], ['內容區 寬', 'body.w'], ['內容區 高', 'body.h'], ['更新日期 X', 'update.x'], ['更新日期 Y', 'update.y']];
+  const COLS = [['表頭色', 'colors.head'], ['第二表頭色', 'colors.head2'], ['表格列色 1', 'colors.band1'], ['表格列色 2', 'colors.band2']];
+  const getp = (o, path) => path.split('.').reduce((a, k) => (a == null ? a : a[k]), o);
+  const setp = (o, path, v) => { const ks = path.split('.'), last = ks.pop(); ks.reduce((a, k) => a[k], o)[last] = v; };
+  const render = () => {
+    const t = st.tpl, num = t.content.number;
+    $('#tpl-prev').innerHTML = `<div><div class="muted" style="margin-bottom:4px">封面</div>${tplPreview(t, 'cover')}</div><div><div class="muted" style="margin-bottom:4px">內容頁（虛線：橘＝標題、綠＝內容區、紫＝頁碼）</div>${tplPreview(t, 'content')}</div>`;
+    $('#tpl-notes').innerHTML = (t.notes || []).length ? `<div class="muted" style="margin-top:8px">擷取時有差異的地方：</div><ul class="muted" style="margin:4px 0 0 18px">${t.notes.map(n => `<li>${esc(n)}</li>`).join('')}</ul>` : '';
+    $('#tpl-source').textContent = t.source || '（未命名）';
+    $('#tpl-num-show').checked = !!num;
+    $$('#tpl-form [data-p]').forEach(i => { const v = getp(t, i.dataset.p); i.value = i.type === 'color' ? '#' + (v || '000000') : (v ?? ''); });
+    $$('#tpl-form [data-pn]').forEach(i => { const v = num ? getp(t, i.dataset.pn) : ''; i.value = v ?? ''; i.disabled = !num; });
+  };
+  const layoutSelect = (id, cur) => `<select id="${id}">${st.pkg.layouts.map(l => `<option value="${esc(l.path)}" ${l.path === cur ? 'selected' : ''}>${esc(l.name)}${l.uses ? `（${l.uses} 張投影片使用）` : ''}</option>`).join('')}</select>`;
+  openModal(`<h3 style="margin-bottom:6px">簡報版面 · ${esc(S.project.code)}</h3>
+    <p class="muted" style="margin:0 0 12px">每個專案可以有自己的簡報版面。上傳該專案慣用的 .pptx，系統會擷取它的<b>母片版面</b>（背景、標誌與圖片、標題與頁碼位置、字型、色彩）套用在「匯出 PowerPoint」。只在你的瀏覽器內讀取檔案，簡報內容不會上傳；存下來的只有擷取出的版面。</p>
+    ${loadErr ? `<div class="msg err" style="display:block">${esc(loadErr)}</div>` : ''}
+    <div class="card" style="margin-bottom:12px"><div>目前版面：<b id="tpl-source"></b>${saved ? '' : '　<span class="muted">（尚未為此專案設定，使用內建預設）</span>'}</div>
+      <div style="margin-top:10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap"><label class="btn" style="cursor:pointer">選擇 .pptx 檔案…<input id="tpl-file" type="file" accept=".pptx,application/vnd.openxmlformats-officedocument.presentationml.presentation" style="display:none"></label><span id="tpl-file-msg" class="muted"></span></div>
+      <div id="tpl-pick" class="form" style="margin-top:10px"></div></div>
+    <div id="tpl-prev" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px"></div><div id="tpl-notes"></div>
+    <details open style="margin-top:14px"><summary style="cursor:pointer;font-weight:600">調整版面（可直接修改數值，單位：英吋／pt）</summary>
+      <div id="tpl-form" style="margin-top:10px">
+        <div class="tpl-grid"><label>字型<input data-p="font" type="text" list="tpl-fonts"></label>${COLS.map(([l, p]) => `<label>${l}<input data-p="${p}" type="color"></label>`).join('')}</div>
+        <datalist id="tpl-fonts"><option value="微軟正黑體"><option value="標楷體"><option value="新細明體"><option value="Arial"><option value="Calibri"></datalist>
+        <div class="tpl-grid" style="margin-top:10px">${NUM.map(([l, p]) => `<label>${l}<input data-p="${p}" type="number" step="0.01"></label>`).join('')}</div>
+        <div class="tpl-grid" style="margin-top:10px;align-items:end"><label class="chk" style="padding:6px 10px"><input id="tpl-num-show" type="checkbox">顯示頁碼</label><label>頁碼 X<input data-pn="content.number.x" type="number" step="0.01"></label><label>頁碼 Y<input data-pn="content.number.y" type="number" step="0.01"></label></div>
+      </div></details>
+    <div id="tpl-msg" class="msg" style="margin-top:10px"></div>
+    <div class="form-actions"><button class="btn danger" id="tpl-reset" style="margin-right:auto" ${saved ? '' : 'disabled'}>還原為預設版面</button><button class="btn" id="tpl-try">用此版面試匯出</button><button class="btn" data-act="close-modal">關閉</button><button class="btn primary" id="tpl-save">儲存到此專案</button></div>`);
+  render();
+
+  const rebuild = async () => {
+    setMsg('#tpl-msg', '擷取版面中…', 'ok');
+    try {
+      const old = st.tpl;
+      st.tpl = tplFill(await st.pkg.build(st.sel)); st.tpl.source = st.fileName; st.dirty = true;
+      st.tpl.content.number = st.tpl.content.number || null;
+      void old; render(); setMsg('#tpl-msg', '', 'ok');
+    } catch (e) { setMsg('#tpl-msg', '擷取失敗：' + (e.message || e), 'err'); }
+  };
+  $('#tpl-file').onchange = async e => {
+    const f = e.target.files[0]; if (!f) return;
+    if (f.size > 80 * 1024 * 1024) return setMsg('#tpl-msg', '檔案過大（上限 80 MB）', 'err');
+    $('#tpl-file-msg').textContent = '讀取中…';
+    try {
+      const JSZip = await loadLib(JSZIP_URL, 'JSZip', '壓縮檔讀取元件');
+      st.pkg = await window.PptxTemplate.open(JSZip, await f.arrayBuffer(), window.PptxTemplate.browserTools(), f.name);
+      st.fileName = f.name; st.sel = { cover: st.pkg.suggest.cover, content: st.pkg.suggest.content };
+      $('#tpl-file-msg').textContent = `${f.name}（${st.pkg.slideCount} 張投影片、${st.pkg.layouts.length} 種版面，${st.pkg.W}×${st.pkg.H} 吋）`;
+      $('#tpl-pick').innerHTML = `<label>封面版面${layoutSelect('tpl-cover', st.sel.cover)}</label><label>內容頁版面${layoutSelect('tpl-content', st.sel.content)}</label><div class="full muted">已依這份簡報自動挑選：封面＝第 1 張投影片的版面，內容頁＝其餘投影片最常用的版面。不對的話可在這裡改。</div>`;
+      $('#tpl-cover').onchange = ev => { st.sel.cover = ev.target.value; rebuild(); };
+      $('#tpl-content').onchange = ev => { st.sel.content = ev.target.value; rebuild(); };
+      await rebuild();
+    } catch (er) { $('#tpl-file-msg').textContent = ''; setMsg('#tpl-msg', '無法讀取這個檔案：' + (er.message || er), 'err'); }
+  };
+  $('#tpl-form').addEventListener('input', e => {
+    const i = e.target, t = st.tpl; st.dirty = true;
+    if (i.dataset.p) setp(t, i.dataset.p, i.type === 'number' ? TPL_NUM(i.value) : i.type === 'color' ? i.value.slice(1).toUpperCase() : i.value);
+    else if (i.dataset.pn && t.content.number) setp(t, i.dataset.pn, TPL_NUM(i.value));
+    else if (i.id === 'tpl-num-show') { t.content.number = i.checked ? { x: +(t.slide.w - 1.4).toFixed(2), y: +(t.slide.h - 0.5).toFixed(2), w: 1, h: 0.36, size: 12, color: '595959', font: '', align: 'right' } : null; render(); return; }
+    $('#tpl-prev').innerHTML = `<div><div class="muted" style="margin-bottom:4px">封面</div>${tplPreview(t, 'cover')}</div><div><div class="muted" style="margin-bottom:4px">內容頁（虛線：橘＝標題、綠＝內容區、紫＝頁碼）</div>${tplPreview(t, 'content')}</div>`;
+  });
+  $('#tpl-try').onclick = e => exportDashboardPptx(e.currentTarget, JSON.parse(JSON.stringify(st.tpl)));
+  $('#tpl-save').onclick = async () => {
+    const t = st.tpl, size = JSON.stringify(t).length;
+    if (size > 4.5 * 1024 * 1024) return setMsg('#tpl-msg', `版面資料過大（${(size / 1048576).toFixed(1)} MB，上限約 4.5 MB），請改用圖片較少的版面`, 'err');
+    const { error } = await S.sb.from('project_templates').upsert({ project_id: pid, template: t, updated_by: S.profile.email, updated_at: new Date().toISOString() });
+    if (error) return setMsg('#tpl-msg', '儲存失敗：' + errMsg(error), 'err');
+    S.tpl[pid] = JSON.parse(JSON.stringify(t)); closeModal(); toast('簡報版面已儲存，之後匯出會套用這個版面');
+  };
+  $('#tpl-reset').onclick = async () => {
+    if (!confirm('還原為內建預設版面？目前為此專案儲存的版面會被刪除。')) return;
+    const { error } = await S.sb.from('project_templates').delete().eq('project_id', pid);
+    if (error) return setMsg('#tpl-msg', '還原失敗：' + errMsg(error), 'err');
+    S.tpl[pid] = null; closeModal(); toast('已還原為預設版面');
+  };
 }
 
 // ---------- 總覽 ----------

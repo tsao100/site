@@ -104,3 +104,6 @@ td.num,th.num{text-align:center}.code{font-family:ui-monospace,Menlo,Consolas,mo
 /* 唯讀提示條 */
 .banner{margin:14px 24px 0;padding:9px 14px;border:1px solid #b9d3ee;background:#eaf2fb;border-radius:var(--radius);font-size:13px;color:#16324f}
 @media(max-width:860px){.banner{margin:10px 14px 0}}
+
+/* 簡報版面設定 */
+.tpl-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px}.tpl-grid label{font-size:12px;color:var(--mut)}.tpl-grid input[type=color]{padding:2px;height:34px}

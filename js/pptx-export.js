@@ -7,9 +7,27 @@
   const api = factory();
   if (typeof module === 'object' && module.exports) module.exports = api; else root.PptxExport = api;
 })(typeof self !== 'undefined' ? self : this, function () {
-  const FONT = '微軟正黑體';
+  const DEFAULT_FONT = '微軟正黑體';
   const INK = '1B2733', MUTED = '595959', LINE = 'D5DBE2';
-  const BLUE = '4472C4', BAND1 = 'CFD5EA', BAND2 = 'E9EBF5';
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const mixHex = (h, w, k) => { const p = s => [0, 2, 4].map(i => parseInt(s.slice(i, i + 2), 16)), a = p(h), b = p(w); return a.map((v, i) => Math.round(v * (1 - k) + b[i] * k).toString(16).padStart(2, '0')).join('').toUpperCase(); };
+
+  // 內建預設版面：參考簡報（YT01 界面管理月會）的母片。其他專案可上傳自己的 .pptx 擷取版面取代。
+  function defaultTemplate(assets) {
+    return {
+      version: 1, source: '內建（YT01 界面管理月會版面）', slide: { w: 13.333, h: 7.5 }, font: DEFAULT_FONT,
+      colors: { head: '4472C4', head2: '2F5597', band1: 'CFD5EA', band2: 'E9EBF5' },
+      body: { x: 0.33, y: 0.92, w: 12.66, h: 5.68 },
+      update: { x: 10.42, y: 0.31, w: 2.5, h: 0.37, size: 16, bold: true, color: '000000', align: 'right' },
+      cover: { bg: { image: assets.cover }, objects: [], dark: false, textColor: '000000' },
+      content: {
+        bg: { image: assets.content }, objects: [], dark: false,
+        title: { x: 1.5, y: 0.07, w: 8.8, h: 0.69, size: 32, bold: true, color: '000000', font: '', align: 'left', valign: 'middle' },
+        number: { x: 10.06, y: 6.98, w: 3.0, h: 0.4, size: 12, color: '595959', font: '', align: 'right' },
+      },
+      notes: [],
+    };
+  }
 
   // 圖上用白字標註的色塊要有足夠對比：把過淺的灰換成深一點的灰
   const pc = c => { const h = String(c).replace('#', '').toUpperCase(); return ({ '9CA3AF': '8F98A6', 'D5DBE2': 'BCC3CD' })[h] || h; };
@@ -18,47 +36,107 @@
   const ymd = d => `${d.getFullYear()}/${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')}`;
   const chunk = (arr, n) => { const out = []; for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n)); return out; };
 
-  /* M = dashModel() 的結果；ctx = { PptxGenJS, project, ME, pieSel, STATUSES, STATUS_COLOR, PIE_MODES, REV_ORDER, assets, fn, today } */
+  /* M = dashModel() 的結果；ctx = { PptxGenJS, project, ME, pieSel, STATUSES, STATUS_COLOR, PIE_MODES, REV_ORDER, assets, template, fn, today }
+     template 省略時用內建預設版面（defaultTemplate）。 */
   function build(M, ctx) {
     const { PptxGenJS, project, ME, STATUSES, STATUS_COLOR, PIE_MODES, REV_ORDER, assets, fn, today } = ctx;
+    const T = ctx.template || defaultTemplate(assets);
+    const FONT = T.font || DEFAULT_FONT;
+    const COL = Object.assign({ head: '4472C4', head2: '2F5597', band1: 'CFD5EA', band2: 'E9EBF5' }, T.colors || {});
+    const BLUE = COL.head, BAND1 = COL.band1, BAND2 = COL.band2, TOTAL = mixHex(COL.head, 'FFFFFF', 0.6);
+    const SW = T.slide.w, SH = T.slide.h;
     const pieSel = Object.keys(PIE_MODES).filter(k => (ctx.pieSel || []).includes(k));
     const upd = rocDate(today), rp = rocParts(today);
     const pres = new PptxGenJS();
-    pres.layout = 'LAYOUT_WIDE';                       // 13.333" × 7.5"，與參考簡報相同
+    pres.defineLayout({ name: 'TPL', width: SW, height: SH });
+    pres.layout = 'TPL';
     pres.title = `${project.code || ''} 界面管理 ICD 作業進度`.trim();
     pres.author = '界面管理系統';
     pres.theme = { headFontFace: FONT, bodyFontFace: FONT };
 
-    // ---- 版面（layout）：封面、內容頁 ----
-    pres.defineSlideMaster({ title: 'COVER', background: { data: assets.cover }, objects: [] });
-    pres.defineSlideMaster({
-      title: 'CONTENT',
-      background: { data: assets.content },
-      objects: [
-        { placeholder: { options: { name: 'title', type: 'title', x: 1.5, y: 0.07, w: 8.8, h: 0.69, fontFace: FONT, fontSize: 32, bold: true, color: '000000', align: 'left', valign: 'middle', margin: 0 }, text: '' } },
-        { text: { text: `更新至 ${upd}`, options: { x: 10.42, y: 0.31, w: 2.5, h: 0.37, fontFace: FONT, fontSize: 16, bold: true, color: '000000', align: 'right', valign: 'middle', margin: 0 } } },
-      ],
-      slideNumber: { x: 10.06, y: 6.98, w: 3.0, h: 0.4, fontFace: FONT, fontSize: 12, color: MUTED, align: 'right' },
+    // ---- 設計座標 → 範本座標 ----
+    // 內容是依 13.333"×7.5" 的「內容區（0.33,0.92,12.66×5.68）」設計；套用到範本時，
+    // 內容頁縮放到範本的內容區，封面縮放到整張投影片，字級依比例微調。
+    const D = { x: 0.33, y: 0.92, w: 12.66, h: 5.68 }, Bd = T.body || D;
+    const gx = Bd.w / D.w, gy = Bd.h / D.h;
+    const bodyMap = { x: v => Bd.x + (v - D.x) * gx, y: v => Bd.y + (v - D.y) * gy, w: v => v * gx, h: v => v * gy, f: clamp(Math.min(gx, gy), 0.8, 1.25) };
+    const cx = SW / 13.333, cy = SH / 7.5;
+    const coverMap = { x: v => v * cx, y: v => v * cy, w: v => v * cx, h: v => v * cy, f: clamp(Math.min(cx, cy), 0.8, 1.25) };
+    const FONT_KEYS = ['fontSize', 'titleFontSize', 'legendFontSize', 'dataLabelFontSize', 'catAxisLabelFontSize', 'valAxisLabelFontSize'];
+    function wrap(slide, map) {
+      const fz = v => Math.round(v * map.f * 2) / 2;
+      const geo = o => {
+        if (!o) return o;
+        const r = Object.assign({}, o);
+        if (typeof r.x === 'number') r.x = map.x(r.x);
+        if (typeof r.y === 'number') r.y = map.y(r.y);
+        if (typeof r.w === 'number') r.w = map.w(r.w);
+        if (typeof r.h === 'number') r.h = map.h(r.h);
+        if (Array.isArray(r.colW)) r.colW = r.colW.map(map.w);
+        if (typeof r.rowH === 'number') r.rowH = map.h(r.rowH); else if (Array.isArray(r.rowH)) r.rowH = r.rowH.map(map.h);
+        if (typeof r.rectRadius === 'number') r.rectRadius *= map.f;
+        FONT_KEYS.forEach(k => { if (typeof r[k] === 'number') r[k] = fz(r[k]); });
+        return r;
+      };
+      const runs = t => (Array.isArray(t) ? t.map(r => (r && r.options ? Object.assign({}, r, { options: geo(r.options) }) : r)) : t);
+      const rows = rs => rs.map(row => row.map(c => (c && c.options && typeof c.options.fontSize === 'number' ? Object.assign({}, c, { options: Object.assign({}, c.options, { fontSize: fz(c.options.fontSize) }) }) : c)));
+      return {
+        addText: (t, o) => slide.addText(runs(t), geo(o)), addShape: (k, o) => slide.addShape(k, geo(o)),
+        addChart: (k, d, o) => slide.addChart(k, d, geo(o)), addTable: (r, o) => slide.addTable(rows(r), geo(o)),
+      };
+    }
+
+    // ---- 版面（layout）：封面、內容頁（背景、圖片、固定文字放進母片；形狀逐頁繪製以保留樣式） ----
+    const masterObjs = part => part.objects.filter(o => o.t === 'image' || o.t === 'text').map(o => (o.t === 'image'
+      ? { image: { x: o.x, y: o.y, w: o.w, h: o.h, data: o.data } }
+      : { text: { text: o.text, options: { x: o.x, y: o.y, w: o.w, h: o.h, fontFace: o.font || FONT, fontSize: o.size, bold: !!o.bold, color: o.color, align: o.align, valign: o.valign, margin: o.margin } } }));
+    const bgOf = bg => (bg && bg.image ? { data: bg.image } : { color: (bg && bg.color) || 'FFFFFF' });
+    const decorate = (slide, part) => part.objects.filter(o => o.t === 'shape').forEach(o => {
+      const kind = pres.shapes[o.shape] || pres.shapes.RECTANGLE;
+      const base = { x: o.x, y: o.y, w: o.w, h: o.h };
+      if (o.rot) base.rotate = o.rot; if (o.flipH) base.flipH = true; if (o.flipV) base.flipV = true;
+      const ln = o.line ? { color: o.line.color, width: o.line.pt } : { type: 'none' };
+      if (o.shape === 'LINE') slide.addShape(kind, Object.assign(base, { line: ln }));
+      else if (o.text) slide.addText(o.text.text, Object.assign(base, { shape: kind, fill: o.fill ? { color: o.fill } : { type: 'none' }, line: ln, fontFace: o.text.font || FONT, fontSize: o.text.size, bold: !!o.text.bold, color: o.text.color, align: o.text.align, valign: o.text.valign, margin: o.text.margin, isTextBox: true }));
+      else slide.addShape(kind, Object.assign(base, { fill: o.fill ? { color: o.fill } : { type: 'none' }, line: ln }));
     });
+    const CP = T.cover, CT = T.content, TT = CT.title || { x: 0.4, y: 0.1, w: SW - 3.2, h: 0.7, size: 28, bold: true, color: '000000', font: '', align: 'left', valign: 'middle' };
+    const UP = Object.assign({ x: SW - 2.95, y: 0.3, w: 2.6, h: 0.37, size: 16, bold: true, color: '000000', align: 'right' }, T.update || {});
+    const titleW = UP.x > TT.x && UP.x < TT.x + TT.w ? Math.max(2, UP.x - TT.x - 0.1) : TT.w;   // 標題框不要壓到「更新至」
+    pres.defineSlideMaster({ title: 'COVER', background: bgOf(CP.bg), objects: masterObjs(CP) });
+    const contentMaster = {
+      title: 'CONTENT',
+      background: bgOf(CT.bg),
+      objects: [
+        ...masterObjs(CT),
+        { placeholder: { options: { name: 'title', type: 'title', x: TT.x, y: TT.y, w: titleW, h: TT.h, fontFace: TT.font || FONT, fontSize: TT.size, bold: !!TT.bold, color: TT.color, align: TT.align, valign: TT.valign, margin: 0 }, text: '' } },
+        { text: { text: `更新至 ${upd}`, options: { x: UP.x, y: UP.y, w: UP.w, h: UP.h, fontFace: FONT, fontSize: UP.size, bold: !!UP.bold, color: UP.color, align: UP.align, valign: 'middle', margin: 0 } } },
+      ],
+    };
+    if (CT.number) contentMaster.slideNumber = { x: CT.number.x, y: CT.number.y, w: CT.number.w, h: CT.number.h, fontFace: CT.number.font || FONT, fontSize: CT.number.size, color: CT.number.color, align: CT.number.align };
+    pres.defineSlideMaster(contentMaster);
 
     let section = '';
     const startSection = t => { section = t; pres.addSection({ title: t }); };
     const content = title => {
-      const s = pres.addSlide({ masterName: 'CONTENT', sectionTitle: section });
-      s.addText(title, { placeholder: 'title' });
-      return s;
+      const raw = pres.addSlide({ masterName: 'CONTENT', sectionTitle: section });
+      decorate(raw, CT);
+      raw.addText(title, { placeholder: 'title' });
+      return wrap(raw, bodyMap);
     };
     const sub = (s, text) => s.addText(text, { x: 0.33, y: 0.92, w: 11.7, h: 0.5, fontFace: FONT, fontSize: 24, bold: true, color: INK, valign: 'middle', margin: 0, isTextBox: true });
 
     // ---- 封面 ----
     startSection('封面');
-    const cv = pres.addSlide({ masterName: 'COVER', sectionTitle: section });
-    cv.addText(project.name || project.code || '界面管理系統', { x: 1.2, y: 2.5, w: 10.9, h: 1.2, fontFace: FONT, fontSize: 32, bold: true, color: '000000', align: 'center', valign: 'middle', isTextBox: true });
+    const cvRaw = pres.addSlide({ masterName: 'COVER', sectionTitle: section });
+    decorate(cvRaw, CP);
+    const cv = wrap(cvRaw, coverMap), cvColor = CP.textColor || '000000';
+    cv.addText(project.name || project.code || '界面管理系統', { x: 1.2, y: 2.5, w: 10.9, h: 1.2, fontFace: FONT, fontSize: 32, bold: true, color: cvColor, align: 'center', valign: 'middle', isTextBox: true });
     cv.addText([
       { text: '界面管理 ICD 作業進度報告', options: { fontSize: 44, bold: true, breakLine: true } },
       { text: `${rp.y} 年 ${rp.m} 月份`, options: { fontSize: 28, bold: true } },
-    ], { x: 1.2, y: 3.8, w: 10.9, h: 1.7, fontFace: FONT, color: '000000', align: 'center', valign: 'top', isTextBox: true });
-    cv.addText(upd, { x: 11.76, y: 6.96, w: 1.33, h: 0.4, fontFace: FONT, fontSize: 14, color: INK, align: 'right', valign: 'middle', margin: 0, isTextBox: true });
+    ], { x: 1.2, y: 3.8, w: 10.9, h: 1.7, fontFace: FONT, color: cvColor, align: 'center', valign: 'top', isTextBox: true });
+    cv.addText(upd, { x: 11.76, y: 6.96, w: 1.33, h: 0.4, fontFace: FONT, fontSize: 14, color: cvColor, align: 'right', valign: 'middle', margin: 0, isTextBox: true });
 
     // ---- 總覽：狀態統計＋類別分佈＋版次分佈 ----
     startSection('總覽');
@@ -104,8 +182,8 @@
       const H = (text, o = {}) => ({ text, options: Object.assign({ bold: true, color: 'FFFFFF', fill: { color: BLUE }, align: 'center', valign: 'middle', fontFace: FONT, fontSize: 13 }, o) });
       const P = M.matrix.length;
       const rows = [
-        [H('對口單位', { rowspan: 2 }), H(`${ME} 主導`, { colspan: 5 }), H(`對方主導（${ME} 從屬）`, { colspan: 5, fill: { color: '2F5597' } }), H('合計', { rowspan: 2 })],
-        [...['O', 'I', 'S', 'P', 'F'].map(l => H(l)), ...['O', 'I', 'S', 'P', 'F'].map(l => H(l, { fill: { color: '2F5597' } }))],
+        [H('對口單位', { rowspan: 2 }), H(`${ME} 主導`, { colspan: 5 }), H(`對方主導（${ME} 從屬）`, { colspan: 5, fill: { color: COL.head2 } }), H('合計', { rowspan: 2 })],
+        [...['O', 'I', 'S', 'P', 'F'].map(l => H(l)), ...['O', 'I', 'S', 'P', 'F'].map(l => H(l, { fill: { color: COL.head2 } }))],
       ];
       const sums = new Array(11).fill(0);
       M.matrix.forEach((r, k) => {
@@ -115,8 +193,8 @@
         const num = v => ({ text: String(v), options: { align: 'center', valign: 'middle', fill, fontFace: FONT, fontSize: 13, color: v ? INK : '8A96A3' } });
         rows.push([{ text: r.p, options: { bold: true, align: 'left', valign: 'middle', fill, fontFace: FONT, fontSize: 13, color: INK } }, ...vals.map(num), { text: String(total), options: { bold: true, align: 'center', valign: 'middle', fill, fontFace: FONT, fontSize: 13, color: INK } }]);
       });
-      const T = { bold: true, fill: { color: 'B4C6E7' }, align: 'center', valign: 'middle', fontFace: FONT, fontSize: 13, color: INK };
-      rows.push([{ text: '合計', options: Object.assign({}, T, { align: 'left' }) }, ...sums.map(v => ({ text: String(v), options: Object.assign({}, T) }))]);
+      const TOT = { bold: true, fill: { color: TOTAL }, align: 'center', valign: 'middle', fontFace: FONT, fontSize: 13, color: INK };
+      rows.push([{ text: '合計', options: Object.assign({}, TOT, { align: 'left' }) }, ...sums.map(v => ({ text: String(v), options: Object.assign({}, TOT) }))]);
       const rowH = Math.min(0.34, 4.6 / (P + 3));
       s.addTable(rows, { x: 0.33, y: 1.55, w: 12.66, colW: [2.1, ...new Array(10).fill(0.88), 1.76], rowH, border: { type: 'solid', pt: 1, color: 'FFFFFF' }, objectName: '界面矩陣表' });
       const unset = M.pOrder.reduce((a, p) => a + M.pRows[p].length, 0) - sums[10];   // 狀態未設定者不在矩陣的 O/I/S/P/F 內
@@ -192,18 +270,18 @@
         s.addTable(tbl, { x: 0.33, y: 1.55, w: 12.66, colW: widths, rowH: [0.45, ...new Array(part.length).fill(0.55)], border: { type: 'solid', pt: 1, color: 'FFFFFF' }, objectName: title });
       });
     };
-    const W = [1.9, 5.3, 1.1, 1.6, 1.5, 1.26];
-    listSlides('逾期待處理', M.overdue, ['ICD 編碼', '名稱', '對口單位', '狀態', '應回覆日', '逾期'], W, i => {
+    const COLW = [1.9, 5.3, 1.1, 1.6, 1.5, 1.26];
+    listSlides('逾期待處理', M.overdue, ['ICD 編碼', '名稱', '對口單位', '狀態', '應回覆日', '逾期'], COLW, i => {
       const d = fn.dueOf(i);
       return [{ text: i.code }, { text: fn.splitTitle(i.title)[0] }, { text: fn.partnerOf(i) }, { text: i.status || '—' },
         { text: d ? d.replace(/-/g, '/') : '—', o: { color: 'C00000' } }, { text: d ? `${fn.daysBetween(today, fn.parseD(d))} 天` : '逾期回覆', o: { color: 'C00000', bold: true } }];
     }, '本次無。');
-    listSlides('90 天內預計完成', M.soon, ['ICD 編碼', '名稱', '對口單位', '狀態', '預計完成日', '剩餘'], W, i => [
+    listSlides('90 天內預計完成', M.soon, ['ICD 編碼', '名稱', '對口單位', '狀態', '預計完成日', '剩餘'], COLW, i => [
       { text: i.code }, { text: fn.splitTitle(i.title)[0] }, { text: fn.partnerOf(i) }, { text: i.status || '—' },
       { text: String(i.expected_end).replace(/-/g, '/') }, { text: `${fn.daysBetween(fn.parseD(i.expected_end), today)} 天` }], '未來 90 天沒有預計完成項目。');
 
     const fileName = `${project.code || 'ICD'}_界面管理儀表板_${ymd(today).replace(/\//g, '')}.pptx`;
     return { pres, fileName };
   }
-  return { build };
+  return { build, defaultTemplate };
 });
