@@ -6,4 +6,4 @@ window.APP_CONFIG = {
   // 正式網址（GitHub Pages），例如 "https://<帳號>.github.io/<repo>/"。信件連結會導回這裡；留空則使用目前網址。
   // 這個網址也必須加入 Supabase → Authentication → URL Configuration → Redirect URLs。
   SITE_URL: ""
-};
+}; 
