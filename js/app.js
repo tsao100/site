@@ -248,6 +248,7 @@ function route() {
   else if (p === 'icds') { const cat = CATS[arg] ? arg : 'ext_led'; $('#page-title').textContent = CATS[cat]; viewList(view, cat); }
   else if (p === 'log') { $('#page-title').textContent = PAGES.log; viewLog(view); }
   else if (p === 'admin') { if (!isAdmin()) { location.hash = '#/dashboard'; return; } $('#page-title').textContent = PAGES.admin; viewAdmin(view); }
+  if (S.project && p !== 'admin') { $('#page-actions').insertAdjacentHTML('beforeend', ' <button class="btn" id="btn-xlsx" title="用 Excel 更新資料／匯出成原來格式的 Excel">Excel 匯入／匯出…</button>'); $('#btn-xlsx').onclick = openExcelDialog; }
   window.scrollTo(0, 0);
 }
 window.addEventListener('hashchange', route);
@@ -452,6 +453,222 @@ async function openTemplateDialog() {
     const { error } = await S.sb.from('project_templates').delete().eq('project_id', pid);
     if (error) return setMsg('#tpl-msg', '還原失敗：' + errMsg(error), 'err');
     S.tpl[pid] = null; closeModal(); toast('已還原為預設版面');
+  };
+}
+
+// ---------- Excel 匯入／匯出 ----------
+// 匯入：上傳原本作業用的 Excel，自動辨識標題列與欄位（可手動改），先預覽「新增／更新／無變更」再套用。
+// 匯出：以原來的 Excel 當範本，把目前資料寫回去（保留欄位順序、樣式、欄寬與你自己的欄位）；沒有範本時用標準格式。
+const EXCELJS_URL = 'https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js';
+let EXCEL_KINDS = null;
+const excelKinds = () => (EXCEL_KINDS = EXCEL_KINDS || window.ExcelIO.makeKinds(FIELDS));
+const u8ToB64 = u8 => { let t = ''; for (let i = 0; i < u8.length; i += 0x8000) t += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(t); };
+const b64ToU8 = b => Uint8Array.from(atob(b), c => c.charCodeAt(0));
+const colLetter = n => { let t = ''; while (n > 0) { const m = (n - 1) % 26; t = String.fromCharCode(65 + m) + t; n = Math.floor((n - 1) / 26); } return t; };
+const todayCompact = () => { const d = new Date(); return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`; };
+function downloadBuffer(buf, fileName, mime) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([buf], { type: mime }));
+  a.download = fileName; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+function excelData() {   // 目前專案的資料（匯出用）
+  const ids = new Set(S.icds.map(i => i.id)), byId2 = new Map(S.icds.map(i => [i.id, i]));
+  return { icds: S.icds, revs: S.revs.filter(r => ids.has(r.icd_id)), corr: S.corr.filter(r => ids.has(r.icd_id)),
+    codeOf: id => (byId2.get(id) || {}).code, titleOf: id => (byId2.get(id) || {}).title, revOrder: REV_ORDER };
+}
+async function reloadKeepProject() {   // 匯入後重新載入資料，停留在同一個專案
+  const pid = S.project.id;
+  try { localStorage.setItem('icd_project', pid); } catch (_) { /* ignore */ }
+  await loadAll(); route();
+}
+async function runPool(items, n, fn) {   // 有限並行：回傳錯誤清單
+  const errs = []; let i = 0;
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (i < items.length) { const it = items[i++]; try { await fn(it); } catch (e) { errs.push(e); } } }));
+  return errs;
+}
+async function insertChunks(table, rows, size = 100) {
+  const errs = [];
+  for (let i = 0; i < rows.length; i += size) {
+    const chunk = rows.slice(i, i + size), keys = [...new Set(chunk.flatMap(r => Object.keys(r)))];
+    const { error } = await S.sb.from(table).insert(chunk.map(r => Object.fromEntries(keys.map(k => [k, r[k] ?? null]))));
+    if (error) errs.push(error);
+  }
+  return errs;
+}
+
+async function openExcelDialog() {
+  if (!S.project) return;
+  const pid = S.project.id, edit = canEdit(), IO = window.ExcelIO;
+  let meta = null, loadErr = '';
+  try {
+    const { data, error } = await S.sb.from('project_excel_files').select('file_name,mapping,updated_at,updated_by').eq('project_id', pid).maybeSingle();
+    if (error) throw error; meta = data;
+  } catch (e) { loadErr = /project_excel_files|schema cache|does not exist/i.test(e.message || '') ? '資料庫尚未建立 Excel 範本資料表（supabase/migrate_excel_template.sql）：匯入與標準格式匯出仍可使用，但無法記住原檔當範本。' : errMsg(e); }
+  const kinds = excelKinds();
+  const sheetNames = meta ? meta.mapping.sheets.filter(c => c.kind !== 'skip').map(c => [c.name, c.kind]) : [['（標準格式）', 'default']];
+  const KL = IO.KIND_LABEL;
+  openModal(`<h3 style="margin-bottom:6px">Excel 匯入／匯出 · ${esc(S.project.code)}</h3>
+    ${loadErr ? `<div class="msg err" style="display:block">${esc(loadErr)}</div>` : ''}
+    <div class="card" style="margin-bottom:14px"><h3>匯出</h3>
+      <p class="muted" style="margin:0 0 8px">${meta ? `原檔範本：<b>${esc(meta.file_name)}</b>（${esc((meta.updated_at || '').slice(0, 10))} 設定）。匯出會把目前資料寫回這份檔案：保留欄位順序、樣式、欄寬、你自己的欄位與公式；原檔有、系統沒有的列會保留原樣；系統是空白的欄位不會清掉 Excel 上已有的內容。` : '尚未設定原檔範本：先用標準格式匯出。要「與原來格式相同」，請在下方匯入你原本的 Excel 並勾選「設為匯出範本」。'}</p>
+      ${meta ? `<div class="pie-checks" id="xl-sheets-sel" style="margin-bottom:8px">${sheetNames.map(([n, k]) => `<label class="chk"><input type="checkbox" data-xsheet="${esc(n)}" checked>${esc(n)}（${KL[k] || ''}）</label>`).join('')}</div>` : ''}
+      <div style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn primary" id="xl-export">匯出 Excel</button>${meta && edit ? '<button class="btn danger" id="xl-del-tpl">移除範本</button>' : ''}</div>
+      <div id="xl-exp-msg" class="muted" style="margin-top:8px"></div></div>
+    ${edit ? `<div class="card"><h3>匯入（用 Excel 更新資料）</h3>
+      <p class="muted" style="margin:0 0 8px">選擇原本作業用的 .xlsx。系統會找出標題列、依欄位名稱自動對應（你可以修改），先顯示會新增／更新哪些資料，確認後才寫入。以「ICD 編碼」比對既有資料；Excel 空白的儲存格預設不會清掉系統資料。</p>
+      <label class="btn" style="cursor:pointer">選擇 .xlsx 檔案…<input id="xl-file" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" style="display:none"></label>
+      <span id="xl-file-msg" class="muted" style="margin-left:8px"></span>
+      <div id="xl-sheets"></div>
+      <div id="xl-opts" class="hidden" style="margin-top:10px">
+        <label class="chk" style="margin-right:8px"><input id="xl-clear" type="checkbox">空白儲存格也清空系統內的欄位</label>
+        <label class="chk"><input id="xl-tpl" type="checkbox" ${meta ? '' : 'checked'}>設為此專案的匯出範本（之後匯出沿用這個檔案的格式）</label>
+        <div class="form-actions" style="justify-content:flex-start;margin-top:10px"><button class="btn" id="xl-diff">分析差異</button><button class="btn primary" id="xl-apply" disabled>套用匯入</button></div>
+      </div>
+      <div id="xl-result" style="margin-top:10px"></div></div>` : '<p class="muted">匯入需要編輯權限。</p>'}
+    <div class="form-actions"><button class="btn" data-act="close-modal">關閉</button></div>`);
+
+  const xmsg = (el, t, cls) => { $(el).textContent = t || ''; $(el).className = 'msg' + (cls ? ' ' + cls : ''); $(el).style.display = t ? 'block' : 'none'; };
+  // ---------- 匯出 ----------
+  $('#xl-export').onclick = async e => {
+    const btn = e.currentTarget; btn.disabled = true; xmsg('#xl-exp-msg', '產生 Excel 中…', 'ok');
+    try {
+      const ExcelJS = await loadLib(EXCELJS_URL, 'ExcelJS', 'Excel 元件'), data = excelData();
+      let wb, cfg, base;
+      if (meta) {
+        const { data: row, error } = await S.sb.from('project_excel_files').select('file_name,data,mapping').eq('project_id', pid).maybeSingle();
+        if (error || !row) throw new Error(error ? errMsg(error) : '找不到範本檔');
+        wb = new ExcelJS.Workbook(); await wb.xlsx.load(b64ToU8(row.data).buffer);
+        cfg = row.mapping.sheets; base = row.file_name.replace(/\.xlsx$/i, '') + '_匯出';
+      } else { ({ wb, cfg } = IO.buildDefault(ExcelJS, kinds, data, CATS)); base = `${S.project.code}_ICD清單`; }
+      const only = meta ? $$('#xl-sheets-sel input:checked').map(x => x.dataset.xsheet) : null;
+      if (meta && !only.length) throw new Error('請至少勾選一個要匯出的工作表');
+      const sum = IO.fillWorkbook(wb, cfg, kinds, data, only);
+      downloadBuffer(await wb.xlsx.writeBuffer(), `${base}_${todayCompact()}.xlsx`, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      xmsg('#xl-exp-msg', '已匯出：' + sum.map(x => `${x.name}：${x.msg}`).join('；'), 'ok');
+    } catch (er) { xmsg('#xl-exp-msg', '匯出失敗：' + (er.message || er), 'err'); }
+    finally { btn.disabled = false; }
+  };
+  if ($('#xl-del-tpl')) $('#xl-del-tpl').onclick = async () => {
+    if (!confirm('移除此專案的 Excel 範本？之後匯出會改用標準格式。')) return;
+    const { error } = await S.sb.from('project_excel_files').delete().eq('project_id', pid);
+    if (error) return xmsg('#xl-exp-msg', '移除失敗：' + errMsg(error), 'err');
+    closeModal(); toast('已移除 Excel 範本');
+  };
+  if (!edit) return;
+
+  // ---------- 匯入 ----------
+  const xs = { wb: null, buf: null, fileName: '', cfgs: [], diff: null };
+  const labelOf = (kind, k) => ((kinds[kind].fields.find(f => f.k === k) || {}).l) || k;
+  const invalidate = () => { xs.diff = null; $('#xl-apply').disabled = true; $('#xl-result').innerHTML = ''; };
+  const needKey = c => (c.kind === 'icd' ? 'code' : 'icd_code');
+  const renderSheets = () => {
+    $('#xl-sheets').innerHTML = xs.cfgs.map((c, i) => {
+      const ok = c.kind === 'skip' || Object.values(c.cols).includes(needKey(c));
+      const fieldOpts = c.kind === 'skip' ? '' : kinds[c.kind].fields.map(f => `<option value="${f.k}">${esc(f.l)}${f.display ? '（僅匯出對照用）' : ''}</option>`).join('');
+      const maps = c.kind === 'skip' ? '' : `<div class="xl-map">${c.headers.map(h => {
+        const cur = c.cols[h.col] || '', fuzzy = c.fuzzy && c.fuzzy[h.col];
+        return `<label class="xl-col ${fuzzy ? 'fz' : ''}"><span>${colLetter(h.col)}　${esc(h.text.slice(0, 24))}${fuzzy ? ' <i title="只是近似比對，請確認">≈</i>' : ''}</span><select data-xc="${h.col}"><option value="">（不匯入）</option>${fieldOpts.replace(`value="${cur}"`, `value="${cur}" selected`)}</select></label>`;
+      }).join('')}</div>${ok ? '' : `<div class="msg err" style="display:block;margin-top:6px">尚未對應「${c.kind === 'icd' ? 'ICD 編碼' : 'ICD 編碼'}」欄，這個工作表無法匯入</div>`}`;
+      return `<div class="xl-sheet" data-i="${i}"><div class="xl-head"><b>${esc(c.name)}</b><span class="muted">（${c.nRows} 列資料）</span>
+        <label>內容<select data-xk="kind">${['icd', 'rev', 'corr', 'skip'].map(k => `<option value="${k}" ${c.kind === k ? 'selected' : ''}>${IO.KIND_LABEL[k]}</option>`).join('')}</select></label>
+        ${c.kind === 'icd' ? `<label>類別<select data-xk="category"><option value="auto" ${c.category === 'auto' ? 'selected' : ''}>依欄位／主導從屬判斷</option>${Object.entries(CATS).map(([k, v]) => `<option value="${k}" ${c.category === k ? 'selected' : ''}>${esc(v)}</option>`).join('')}</select></label>` : ''}
+        ${c.kind !== 'skip' ? `<label>標題列<input data-xk="headerRow" type="number" min="1" value="${c.headerRow}" style="width:64px"></label>` : ''}</div>${maps}</div>`;
+    }).join('');
+    $('#xl-opts').classList.toggle('hidden', !xs.cfgs.length);
+  };
+  $('#xl-file').onchange = async e => {
+    const f = e.target.files[0]; if (!f) return;
+    if (!/\.xlsx$/i.test(f.name)) return xmsg('#xl-file-msg', '請選擇 .xlsx 檔（舊版 .xls 請先在 Excel 另存為 .xlsx）', 'err');
+    $('#xl-file-msg').textContent = '讀取中…'; $('#xl-file-msg').className = 'muted';
+    try {
+      const ExcelJS = await loadLib(EXCELJS_URL, 'ExcelJS', 'Excel 元件');
+      xs.buf = await f.arrayBuffer(); xs.fileName = f.name; xs.wb = new ExcelJS.Workbook(); await xs.wb.xlsx.load(xs.buf.slice(0));
+      xs.cfgs = IO.analyze(xs.wb, kinds); invalidate(); renderSheets();
+      $('#xl-file-msg').textContent = `${f.name}（${xs.wb.worksheets.length} 個工作表）：已自動辨識欄位，請確認後按「分析差異」`;
+    } catch (er) { xmsg('#xl-file-msg', '無法讀取這個檔案：' + (er.message || er), 'err'); }
+  };
+  $('#xl-sheets').addEventListener('change', e => {
+    const box = e.target.closest('.xl-sheet'); if (!box) return;
+    const c = xs.cfgs[+box.dataset.i], ws = xs.wb.getWorksheet(c.name);
+    if (e.target.dataset.xk === 'kind') { c.kind = e.target.value; c.category = c.kind === 'icd' ? 'auto' : 'auto'; IO.reheader(ws, c, kinds); }
+    else if (e.target.dataset.xk === 'category') c.category = e.target.value;
+    else if (e.target.dataset.xk === 'headerRow') { c.headerRow = Math.max(1, +e.target.value || 1); IO.reheader(ws, c, kinds); }
+    else if (e.target.dataset.xc) {
+      const col = e.target.dataset.xc, k = e.target.value;
+      Object.keys(c.cols).forEach(x => { if (k && c.cols[x] === k) delete c.cols[x]; });
+      if (k) c.cols[col] = k; else delete c.cols[col];
+      if (c.fuzzy) delete c.fuzzy[col];
+    } else return;
+    invalidate(); renderSheets();
+  });
+  $('#xl-opts').addEventListener('change', invalidate);
+
+  const computeDiff = () => {
+    const clearBlank = $('#xl-clear').checked, active = xs.cfgs.filter(c => c.kind !== 'skip' && Object.values(c.cols).includes(needKey(c)));
+    const reads = active.map(cfg => ({ cfg, ...IO.readSheet(xs.wb.getWorksheet(cfg.name), cfg, kinds) }));
+    const icd = IO.diffIcds(S.icds, reads.filter(r => r.cfg.kind === 'icd'), { ME, clearBlank });
+    const ids = new Set(S.icds.map(i => i.id)), map = new Map(S.icds.map(i => [String(i.code).toLowerCase(), i.id]));
+    icd.news.forEach(n => map.set(String(n.code).toLowerCase(), '(新增)'));
+    const toId = c => map.get(String(c || '').trim().toLowerCase());
+    const rev = IO.diffRevs(S.revs.filter(r => ids.has(r.icd_id)), toId, reads.filter(r => r.cfg.kind === 'rev'), { clearBlank });
+    const corr = IO.diffCorr(S.corr.filter(r => ids.has(r.icd_id)), toId, reads.filter(r => r.cfg.kind === 'corr'), { clearBlank });
+    return { reads, icd, rev, corr, warns: reads.flatMap(r => r.warns) };
+  };
+  const fmtV = v => (v == null || v === '' ? '（空白）' : String(v).length > 28 ? String(v).slice(0, 28) + '…' : String(v));
+  $('#xl-diff').onclick = () => {
+    try {
+      const d = xs.diff = computeDiff(), n = x => x.news.length + x.updates.length;
+      const row = (t, x) => `<tr><td>${t}</td><td>${x.news.length}</td><td>${x.updates.length}</td><td>${x.same}</td></tr>`;
+      const errs = [d.icd, d.rev, d.corr].flatMap(x => x.errors), warns = d.warns.concat([d.icd, d.rev, d.corr].flatMap(x => x.warnings));
+      const upd = d.icd.updates.slice(0, 40).map(u => `<li><b>${esc(u.code)}</b> ${u.detail.map(x => `${esc(labelOf('icd', x.k))}：${esc(fmtV(x.old))} → <b>${esc(fmtV(x.new))}</b>`).join('；')}</li>`).join('');
+      const news = d.icd.news.slice(0, 40).map(x => `<li><b>${esc(x.code)}</b> ${esc(fmtV(x.title))}（${esc(CATS[x.category] || x.category)}）</li>`).join('');
+      $('#xl-result').innerHTML = `<table class="xl-sum"><thead><tr><th></th><th>新增</th><th>更新</th><th>無變更</th></tr></thead><tbody>${row('ICD 清單', d.icd)}${row('版次紀錄', d.rev)}${row('往來文件紀錄', d.corr)}</tbody></table>
+        ${errs.length ? `<details open><summary class="err-t">會略過的資料（${errs.length}）</summary><ul>${errs.slice(0, 30).map(x => `<li>${esc(x.sheet)} 第 ${x.row} 列：${esc(x.msg)}</li>`).join('')}${errs.length > 30 ? '<li>…</li>' : ''}</ul></details>` : ''}
+        ${warns.length ? `<details><summary>提醒（${warns.length}）</summary><ul>${warns.slice(0, 30).map(x => `<li>${esc(x.sheet)} 第 ${x.row} 列：${esc(x.msg)}</li>`).join('')}${warns.length > 30 ? '<li>…</li>' : ''}</ul></details>` : ''}
+        ${d.icd.updates.length ? `<details><summary>ICD 更新內容（前 ${Math.min(40, d.icd.updates.length)} 筆）</summary><ul>${upd}</ul></details>` : ''}
+        ${d.icd.news.length ? `<details><summary>ICD 新增項目（前 ${Math.min(40, d.icd.news.length)} 筆）</summary><ul>${news}</ul></details>` : ''}`;
+      $('#xl-apply').disabled = !(n(d.icd) + n(d.rev) + n(d.corr) || $('#xl-tpl').checked);
+      if (!(n(d.icd) + n(d.rev) + n(d.corr))) $('#xl-result').insertAdjacentHTML('beforeend', '<p class="muted">沒有需要更新的資料。</p>');
+    } catch (er) { xmsg('#xl-file-msg', '分析失敗：' + (er.message || er), 'err'); }
+  };
+  $('#xl-apply').onclick = async e => {
+    const btn = e.currentTarget; btn.disabled = true; const prog = t => { $('#xl-result').innerHTML = `<p class="muted">${esc(t)}</p>`; };
+    const fails = []; const stat = { icdNew: 0, icdUpd: 0, revNew: 0, revUpd: 0, corrNew: 0, corrUpd: 0 };
+    try {
+      let d = computeDiff();
+      // 1) ICD：新增、更新
+      prog(`寫入 ICD：新增 ${d.icd.news.length}、更新 ${d.icd.updates.length}…`);
+      const newRows = d.icd.news.map(r => { const o = { ...r, project_id: pid, updated_by: S.profile.email }; delete o._where; delete o._row; delete o._sheet; return o; });
+      let errs = await insertChunks('icds', newRows); if (errs.length) fails.push(...errs.map(x => 'ICD 新增：' + errMsg(x))); else stat.icdNew = newRows.length;
+      errs = await runPool(d.icd.updates, 6, async u => { const { error } = await S.sb.from('icds').update(u.patch).eq('id', u.id); if (error) throw error; });
+      if (errs.length) fails.push(...errs.slice(0, 5).map(x => 'ICD 更新：' + errMsg(x))); stat.icdUpd = d.icd.updates.length - errs.length;
+      // 2) 重新載入後，再處理版次與往來文件（才找得到剛新增的 ICD）
+      if (d.rev.news.length + d.rev.updates.length + d.corr.news.length + d.corr.updates.length) {
+        prog('重新載入資料…'); await reloadKeepProject(); d = computeDiff();
+        prog(`寫入版次：新增 ${d.rev.news.length}、更新 ${d.rev.updates.length}；往來文件：新增 ${d.corr.news.length}、更新 ${d.corr.updates.length}…`);
+        const strip = r => { const o = { ...r }; delete o._where; delete o.icd_code; return o; };
+        errs = await insertChunks('icd_revisions', d.rev.news.map(strip), 200); if (errs.length) fails.push(...errs.map(x => '版次新增：' + errMsg(x))); else stat.revNew = d.rev.news.length;
+        errs = await runPool(d.rev.updates, 6, async u => { const { error } = await S.sb.from('icd_revisions').update(u.patch).eq('id', u.id); if (error) throw error; });
+        if (errs.length) fails.push(...errs.slice(0, 5).map(x => '版次更新：' + errMsg(x))); stat.revUpd = d.rev.updates.length - errs.length;
+        errs = await insertChunks('icd_correspondence', d.corr.news.map(strip), 200); if (errs.length) fails.push(...errs.map(x => '往來文件新增：' + errMsg(x))); else stat.corrNew = d.corr.news.length;
+        errs = await runPool(d.corr.updates, 6, async u => { const { error } = await S.sb.from('icd_correspondence').update(u.patch).eq('id', u.id); if (error) throw error; });
+        if (errs.length) fails.push(...errs.slice(0, 5).map(x => '往來文件更新：' + errMsg(x))); stat.corrUpd = d.corr.updates.length - errs.length;
+      }
+      // 3) 範本
+      let tplNote = '';
+      if ($('#xl-tpl').checked) {
+        try {
+          if (xs.buf.byteLength > 8 * 1024 * 1024) throw new Error('原檔超過 8 MB');
+          const mapping = { sheets: xs.cfgs.map(c => ({ name: c.name, kind: c.kind, category: c.category, headerRow: c.headerRow, cols: c.cols })) };
+          const { error } = await S.sb.from('project_excel_files').upsert({ project_id: pid, file_name: xs.fileName, data: u8ToB64(new Uint8Array(xs.buf)), mapping, updated_by: S.profile.email, updated_at: new Date().toISOString() });
+          if (error) throw error; tplNote = '；已設為匯出範本';
+        } catch (er) { fails.push('設定匯出範本：' + (er.message || errMsg(er))); }
+      }
+      await reloadKeepProject();
+      $('#xl-result').innerHTML = `<div class="msg ${fails.length ? 'err' : 'ok'}" style="display:block">匯入完成：ICD 新增 ${stat.icdNew}、更新 ${stat.icdUpd}；版次 新增 ${stat.revNew}、更新 ${stat.revUpd}；往來文件 新增 ${stat.corrNew}、更新 ${stat.corrUpd}${tplNote}。${fails.length ? `<br>有 ${fails.length} 項失敗：<br>${fails.slice(0, 8).map(esc).join('<br>')}` : ''}</div>`;
+      toast(fails.length ? '匯入完成，但有部分失敗' : 'Excel 匯入完成', !!fails.length);
+    } catch (er) { $('#xl-result').innerHTML = `<div class="msg err" style="display:block">匯入失敗：${esc(er.message || errMsg(er))}</div>`; btn.disabled = false; }
   };
 }
 

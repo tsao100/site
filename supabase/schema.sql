@@ -268,6 +268,30 @@ drop policy if exists project_templates_delete on public.project_templates;
 create policy project_templates_delete on public.project_templates for delete to authenticated
   using (public.app_role() in ('editor','admin'));
 
+-- ---------- 專案 Excel 範本（匯出「與原檔格式相同」的 Excel 用；每個專案一份） ----------
+-- 保存使用者上傳的原始 .xlsx（base64）與欄位對應，匯出時把目前資料寫回這份檔案，沿用原本的格式。
+create table if not exists public.project_excel_files (
+  project_id uuid primary key references public.projects(id) on delete cascade,
+  file_name text not null,
+  data text not null,
+  mapping jsonb not null,
+  updated_at timestamptz not null default now(),
+  updated_by text
+);
+alter table public.project_excel_files enable row level security;
+drop policy if exists project_excel_files_select on public.project_excel_files;
+create policy project_excel_files_select on public.project_excel_files for select to authenticated
+  using (public.app_role() in ('viewer','editor','admin'));
+drop policy if exists project_excel_files_insert on public.project_excel_files;
+create policy project_excel_files_insert on public.project_excel_files for insert to authenticated
+  with check (public.app_role() in ('editor','admin'));
+drop policy if exists project_excel_files_update on public.project_excel_files;
+create policy project_excel_files_update on public.project_excel_files for update to authenticated
+  using (public.app_role() in ('editor','admin')) with check (public.app_role() in ('editor','admin'));
+drop policy if exists project_excel_files_delete on public.project_excel_files;
+create policy project_excel_files_delete on public.project_excel_files for delete to authenticated
+  using (public.app_role() in ('editor','admin'));
+
 -- 未登入（anon）角色完全不開放
 revoke all on all tables in schema public from anon;
 revoke all on all functions in schema public from anon;

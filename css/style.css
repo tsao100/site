@@ -117,3 +117,18 @@ td.num,th.num{text-align:center}.code{font-family:ui-monospace,Menlo,Consolas,mo
 .exp-chk input{width:auto;margin:0;accent-color:var(--pri)}
 .exp-chk:has(input:checked){background:#eaf2fb}
 @media print{.exp-toolbar,.exp-chk{display:none}}
+
+/* Excel 匯入／匯出 */
+.xl-sheet{border:1px solid var(--line);border-radius:var(--radius);padding:10px 12px;margin-top:10px;background:#fff}
+.xl-head{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;margin-bottom:8px}
+.xl-head label{display:flex;flex-direction:row;align-items:center;gap:6px;font-size:12px;color:var(--mut)}
+.xl-head select,.xl-head input{width:auto;padding:4px 6px}
+.xl-map{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:6px 10px}
+.xl-col{font-size:12px;color:var(--mut);display:flex;flex-direction:column;gap:2px}
+.xl-col select{padding:4px 6px;font-size:12px}
+.xl-col.fz span i{color:#b45309;font-style:normal;font-weight:700}.xl-col.fz select{border-color:#d97706;background:#fffbeb}
+.xl-sum{border-collapse:collapse;margin:6px 0}.xl-sum th,.xl-sum td{border:1px solid var(--line);padding:5px 14px;text-align:center}.xl-sum td:first-child{text-align:left;font-weight:600}
+.err-t{color:#c62828;font-weight:600}
+#xl-result ul{margin:6px 0 6px 18px;font-size:12px}
+@media print{#btn-xlsx{display:none}}
+#modal label.btn{display:inline-flex;width:auto}#xl-opts .chk{display:inline-flex;width:auto}
