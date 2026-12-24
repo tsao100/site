@@ -134,3 +134,5 @@ td.num,th.num{text-align:center}.code{font-family:ui-monospace,Menlo,Consolas,mo
 #modal label.btn{display:inline-flex;width:auto}#xl-opts .chk{display:inline-flex;width:auto}
 .xl-sheet.skip{background:#f7f9fb;padding:8px 12px}.xl-sheet.skip .xl-head{margin:0}
 .xl-missing{border:1px solid #e3b341;background:#fffbeb;border-radius:var(--radius);padding:10px 12px;margin:8px 0;font-size:13px}.xl-missing ul{margin:6px 0 6px 18px;max-height:150px;overflow:auto;font-size:12px}.xl-missing .chk{display:inline-flex;width:auto}
+.xl-wipe{margin-top:10px;border:1px solid #e5a3a3;background:#fdf3f3;border-radius:var(--radius);padding:10px 12px;font-size:13px}.xl-wipe .chk{display:inline-flex;width:auto;margin-right:8px}.xl-wipe .chk.hidden{display:none}
+.xl-clearall{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:14px;padding-top:12px;border-top:1px dashed var(--line);font-size:12px}

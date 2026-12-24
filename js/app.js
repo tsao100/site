@@ -503,10 +503,36 @@ const fmtTime = iso => { const d = new Date(iso); return isNaN(d) ? '' : `${d.ge
 const loadExcelLibs = async () => [await loadLib(EXCELJS_URL, 'ExcelJS', 'Excel 元件'), await loadLib(JSZIP_URL, 'JSZip', '壓縮檔讀取元件')];
 const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
+// ---------- 清除全部／重新匯入 ----------
+const bareRow = r => Object.fromEntries(Object.entries(r).filter(([k]) => !k.startsWith('_')));
+function fullSnapshot() {   // 目前專案的完整資料（還原點用）
+  const ids = new Set(S.icds.map(i => i.id));
+  return { icds: S.icds.map(bareRow), revs: S.revs.filter(r => ids.has(r.icd_id)).map(bareRow), corr: S.corr.filter(r => ids.has(r.icd_id)).map(bareRow) };
+}
+async function replaceData(pid, data) {   // 資料庫單一交易：清除本專案全部 ICD 後寫入 data，失敗則原資料不變
+  const { error } = await S.sb.rpc('replace_project_data', { p_project: pid, p_icds: data.icds, p_revs: data.revs, p_corr: data.corr });
+  if (error) throw new Error(/replace_project_data|schema cache|could not find/i.test(error.message || '') ? '資料庫尚未建立清除功能：請先在 Supabase SQL Editor 執行 supabase/migrate_replace_data.sql（資料沒有任何變動）。' : errMsg(error));
+}
+async function createFullBackup(pid, fileName, after) {   // 沒有還原點就不准清除
+  const full = fullSnapshot(), id = newId();
+  const { error } = await S.sb.from('import_backups').insert([{ id, project_id: pid, created_by: S.profile.email, file_name: fileName,
+    summary: { replace: { before: full.icds.length, after } }, payload: { mode: 'replace', full } }]);
+  if (error) throw new Error('無法建立還原點（請確認已執行 supabase/migrate_import_backups.sql），已取消，資料沒有任何變動。' + errMsg(error));
+  return id;
+}
+
 // 還原：只動「這次匯入」新增／更新過的資料。匯入之後又被手動改過的欄位預設保留現值（不蓋掉後來的修改）。
 async function restoreImport(bk, force) {
   const IO = window.ExcelIO, pl = bk.payload || {};
   await reloadKeepProject();
+  if (pl.mode === 'replace') {   // 「清除全部」的還原點：整批回到清除前的狀態（先替目前狀態也留一個還原點）
+    const out = { reverted: 0, deleted: 0, conflicts: 0, missing: 0, restored: 0, fails: [] };
+    await createFullBackup(S.project.id, '（還原前的狀態）', pl.full.icds.length);
+    await replaceData(S.project.id, pl.full); out.restored = pl.full.icds.length;
+    await S.sb.from('import_backups').update({ restored_at: new Date().toISOString(), restored_by: S.profile.email }).eq('id', bk.id);
+    await reloadKeepProject();
+    return out;
+  }
   const rows = { icds: new Map(S.icds.map(r => [r.id, r])), revs: new Map(S.revs.map(r => [r.id, r])), corr: new Map(S.corr.map(r => [r.id, r])) };
   const tables = { corr: 'icd_correspondence', revs: 'icd_revisions', icds: 'icds' };
   const res = { reverted: 0, deleted: 0, conflicts: 0, missing: 0, restored: 0, fails: [] };
@@ -565,9 +591,11 @@ async function openExcelDialog() {
         <label class="chk" style="margin-right:8px"><input id="xl-clear" type="checkbox">空白儲存格也清空系統內的欄位</label>
         <label class="chk" style="margin-right:8px"><input id="xl-dl" type="checkbox" checked>套用前先下載目前資料的備份 Excel</label>
         <label class="chk"><input id="xl-tpl" type="checkbox" ${meta && !staleTpl ? '' : 'checked'}>設為此專案的匯出範本（之後匯出沿用這個檔案的格式）</label>
+        ${isAdmin() ? `<div class="xl-wipe"><label class="chk"><input id="xl-wipe" type="checkbox">清除本專案全部資料後重新匯入</label><label class="chk hidden" id="xl-keepcorr-wrap"><input id="xl-keepcorr" type="checkbox" checked>保留往來文件紀錄（Excel 沒有提供時）</label><p class="muted" style="margin:6px 0 0">系統資料以這份 Excel 為準重建：Excel 沒有的 ICD 會刪除，只存在系統裡的欄位值會消失。執行前一定會建立完整還原點。</p></div>` : ''}
         <div class="form-actions" style="justify-content:flex-start;margin-top:10px"><button class="btn" id="xl-diff">分析差異</button><button class="btn primary" id="xl-apply" disabled>套用匯入</button></div>
       </div>
-      <div id="xl-result" style="margin-top:10px"></div></div>
+      <div id="xl-result" style="margin-top:10px"></div>
+      ${isAdmin() ? '<div class="xl-clearall"><button class="btn danger" id="xl-clearall">全部清除（不匯入）…</button><span class="muted">刪除本專案全部 ICD、版次紀錄與往來文件，可由下方紀錄還原。</span></div>' : ''}</div>
     <div class="card" style="margin-top:14px"><h3>匯入紀錄與還原</h3>
       <p class="muted" style="margin:0 0 8px">每次匯入前都會建立還原點。匯入結果不對時，按「還原」即可把這次匯入新增的資料刪除、更新過的欄位改回匯入前的值。匯入之後你又手動修改過的欄位會保留現值，不會被蓋掉。</p>
       <div id="xl-backups" class="muted">載入中…</div></div>` : '<p class="muted">匯入需要編輯權限。</p>'}
@@ -620,12 +648,12 @@ async function openExcelDialog() {
   // ---------- 匯入紀錄與還原 ----------
   const loadBackups = async () => {
     const box = $('#xl-backups');
-    const { data, error } = await S.sb.from('import_backups').select('id,created_at,created_by,file_name,summary,payload,restored_at').eq('project_id', pid).order('created_at', { ascending: false }).limit(15);
+    const { data, error } = await S.sb.from('import_backups').select('id,created_at,created_by,file_name,summary,restored_at').eq('project_id', pid).order('created_at', { ascending: false }).limit(15);
     if (error) { box.innerHTML = /import_backups|schema cache|does not exist/i.test(error.message || '') ? '資料庫尚未建立還原點資料表：請在 Supabase SQL Editor 執行 <code>supabase/migrate_import_backups.sql</code>（沒執行時匯入仍可使用，但無法還原）。' : esc(errMsg(error)); return; }
     if (!data.length) { box.textContent = '還沒有匯入紀錄。'; return; }
     box.innerHTML = `<table class="xl-sum" style="width:100%"><thead><tr><th>時間</th><th>檔案</th><th>內容</th><th></th></tr></thead><tbody>${data.map(b => {
       const sm = b.summary || {}, f = x => (x ? `新增 ${x.n || 0}、更新 ${x.u || 0}` : '—');
-      return `<tr data-bk="${b.id}"><td>${esc(fmtTime(b.created_at))}<br><span class="muted">${esc(b.created_by || '')}</span></td><td style="text-align:left">${esc(b.file_name || '')}</td><td style="text-align:left;font-size:12px">ICD ${f(sm.icds)}${sm.icds && sm.icds.d ? `、刪除 ${sm.icds.d}` : ''}<br>版次 ${f(sm.revs)}；往來文件 ${f(sm.corr)}${sm.failed ? `<br><span class="err-t">${sm.failed} 項失敗</span>` : ''}</td><td>${b.restored_at ? `<span class="muted">已還原<br>${esc(fmtTime(b.restored_at))}</span>` : `<button class="btn small" data-restore="${b.id}">還原</button>`} <button class="btn small danger" data-delbk="${b.id}" title="只刪除這筆紀錄，不影響資料">✕</button></td></tr>`;
+      return `<tr data-bk="${b.id}"><td>${esc(fmtTime(b.created_at))}<br><span class="muted">${esc(b.created_by || '')}</span></td><td style="text-align:left">${esc(b.file_name || '')}</td><td style="text-align:left;font-size:12px">${sm.replace ? `全部清除：ICD ${sm.replace.before} → ${sm.replace.after}` : `ICD ${f(sm.icds)}${sm.icds && sm.icds.d ? `、刪除 ${sm.icds.d}` : ''}<br>版次 ${f(sm.revs)}；往來文件 ${f(sm.corr)}${sm.failed ? `<br><span class="err-t">${sm.failed} 項失敗</span>` : ''}`}</td><td>${b.restored_at ? `<span class="muted">已還原<br>${esc(fmtTime(b.restored_at))}</span>` : `<button class="btn small" data-restore="${b.id}">還原</button>`} <button class="btn small danger" data-delbk="${b.id}" title="只刪除這筆紀錄，不影響資料">✕</button></td></tr>`;
     }).join('')}</tbody></table>`;
     box._data = data;
   };
@@ -634,8 +662,11 @@ async function openExcelDialog() {
     if (db) { if (!confirm('刪除這筆匯入紀錄？（不會影響目前的資料，但之後就不能用它還原）')) return; await S.sb.from('import_backups').delete().eq('id', db.dataset.delbk); return loadBackups(); }
     if (!rb) return;
     const bk = (box._data || []).find(x => x.id === rb.dataset.restore); if (!bk) return;
-    const sm = bk.summary || {};
-    if (!confirm(`還原這次匯入？\n\n檔案：${bk.file_name || ''}\n時間：${fmtTime(bk.created_at)}\n\n將刪除這次新增的 ICD ${((bk.payload.icds || {}).new || []).length} 筆、版次 ${((bk.payload.revs || {}).new || []).length} 筆、往來文件 ${((bk.payload.corr || {}).new || []).length} 筆，\n並把更新過的欄位改回匯入前的值（ICD ${((bk.payload.icds || {}).upd || []).length} 筆、版次 ${((bk.payload.revs || {}).upd || []).length} 筆、往來文件 ${((bk.payload.corr || {}).upd || []).length} 筆）。\n匯入之後你又手動修改過的欄位會保留現值。${((bk.payload.icds || {}).del || []).length ? `\n這次匯入刪除的 ${bk.payload.icds.del.length} 筆 ICD（含版次與往來文件）會重新建立。` : ''}`)) return;
+    const { data: full, error: pe } = await S.sb.from('import_backups').select('payload').eq('id', bk.id).maybeSingle();
+    if (pe || !full) return toast('讀取還原點失敗：' + (pe ? errMsg(pe) : '找不到紀錄'), true);
+    bk.payload = full.payload || {};
+    if (bk.payload.mode === 'replace') { if (!confirm(`回到 ${fmtTime(bk.created_at)} 清除前的完整狀態？\n\n目前的資料會整批換成當時的 ${bk.payload.full.icds.length} 筆 ICD，這之後的所有修改都會消失（目前狀態也會另存一個還原點）。`)) return; }
+    else if (!confirm(`還原這次匯入？\n\n檔案：${bk.file_name || ''}\n時間：${fmtTime(bk.created_at)}\n\n將刪除這次新增的 ICD ${((bk.payload.icds || {}).new || []).length} 筆、版次 ${((bk.payload.revs || {}).new || []).length} 筆、往來文件 ${((bk.payload.corr || {}).new || []).length} 筆，\n並把更新過的欄位改回匯入前的值（ICD ${((bk.payload.icds || {}).upd || []).length} 筆、版次 ${((bk.payload.revs || {}).upd || []).length} 筆、往來文件 ${((bk.payload.corr || {}).upd || []).length} 筆）。\n匯入之後你又手動修改過的欄位會保留現值。${((bk.payload.icds || {}).del || []).length ? `\n這次匯入刪除的 ${bk.payload.icds.del.length} 筆 ICD（含版次與往來文件）會重新建立。` : ''}`)) return;
     rb.disabled = true; $('#xl-result').innerHTML = '<p class="muted">還原中…</p>';
     try {
       const r = await restoreImport(bk, false);
@@ -697,13 +728,21 @@ async function openExcelDialog() {
     } else return;
     invalidate(); renderSheets();
   });
-  $('#xl-opts').addEventListener('change', invalidate);
+  $('#xl-opts').addEventListener('change', () => {
+    const w = wiping(), clear = $('#xl-clear'), dl = $('#xl-dl');
+    if ($('#xl-keepcorr-wrap')) $('#xl-keepcorr-wrap').classList.toggle('hidden', !w);
+    clear.disabled = w; dl.disabled = w; if (w) dl.checked = true;
+    $('#xl-apply').textContent = w ? '清除全部並重新匯入' : '套用匯入';
+    invalidate();
+  });
 
+  const wiping = () => !!($('#xl-wipe') && $('#xl-wipe').checked);
   const computeDiff = () => {
+    const wipe = wiping(), exI = wipe ? [] : S.icds;
     const clearBlank = $('#xl-clear').checked, active = xs.cfgs.filter(c => c.kind !== 'skip' && Object.values(c.cols).includes(needKey(c)));
     const reads = active.map(cfg => ({ cfg, ...IO.readSheet(xs.wb.getWorksheet(cfg.name), cfg, kinds) }));
-    const icd = IO.diffIcds(S.icds, reads.filter(r => r.cfg.kind === 'icd'), { ME, clearBlank });
-    const ids = new Set(S.icds.map(i => i.id)), map = new Map(S.icds.map(i => [String(i.code).toLowerCase(), i.id]));
+    const icd = IO.diffIcds(exI, reads.filter(r => r.cfg.kind === 'icd'), { ME, clearBlank });
+    const ids = new Set(exI.map(i => i.id)), map = new Map(exI.map(i => [String(i.code).toLowerCase(), i.id]));
     icd.news.forEach(n => map.set(String(n.code).toLowerCase(), '(新增)'));
     const toId = c => map.get(String(c || '').trim().toLowerCase());
     const wide = IO.revRecsFromIcd(reads), revSheets = reads.filter(r => r.cfg.kind === 'rev').concat(wide.length ? [{ recs: wide }] : []);
@@ -714,8 +753,82 @@ async function openExcelDialog() {
   };
   const fmtV = v => (v == null || v === '' ? '（空白）' : String(v).replace(/\n/g, ' ').length > 28 ? String(v).replace(/\n/g, ' ').slice(0, 28) + '…' : String(v).replace(/\n/g, ' '));
   const suspicious = d => d.icd.news.filter(n => !IO.looksLikeCode(n.code));
+  // 「清除全部後重新匯入」要寫入的完整內容
+  const planReplace = () => {
+    const d = computeDiff(), keepCorr = $('#xl-keepcorr').checked;
+    const old = new Map(S.icds.map(i => [String(i.code).toLowerCase(), i])), used = new Set();
+    const icds = d.icd.news.map(n => {   // 同編碼沿用原本的 id（往來文件與異動紀錄才接得上）
+      const o = old.get(String(n.code).toLowerCase()), id = o && !used.has(o.id) ? o.id : newId(); used.add(id);
+      return bareRow({ ...n, id, updated_by: S.profile.email });
+    });
+    const idOf = new Map(icds.map(i => [String(i.code).toLowerCase(), i.id])), codeOfOld = new Map(S.icds.map(i => [i.id, String(i.code).toLowerCase()]));
+    const hasRevSheet = d.reads.some(r => r.cfg.kind === 'rev'), hasCorrSheet = d.reads.some(r => r.cfg.kind === 'corr');
+    const covered = new Set(d.reads.filter(r => r.cfg.kind === 'icd' && r.cfg.revWide && (r.cfg.revCols || []).length).flatMap(r => r.recs.map(x => String(x.code).toLowerCase())));
+    const carry = (list, skip) => list.map(x => { const c = codeOfOld.get(x.icd_id); if (!c || !idOf.has(c) || (skip && skip.has(c))) return null; return bareRow({ ...x, icd_id: idOf.get(c) }); }).filter(Boolean);
+    const fromFile = list => list.map(x => { const o = bareRow({ ...x, id: newId(), icd_id: idOf.get(String(x.icd_code).toLowerCase()) }); delete o.icd_code; return o; }).filter(x => x.icd_id);
+    const revMap = new Map(); fromFile(d.rev.news).forEach(r => revMap.set(`${r.icd_id}|${r.revision}`, r));
+    const keptRevs = hasRevSheet ? [] : carry(S.revs, covered);   // Excel 沒有提供版次的 ICD：沿用原本的版次紀錄
+    const keptCorr = hasCorrSheet || !keepCorr ? [] : carry(S.corr);
+    const revs = [...revMap.values(), ...keptRevs], corr = hasCorrSheet ? fromFile(d.corr.news) : keptCorr;
+    const gone = S.icds.filter(i => !idOf.has(String(i.code).toLowerCase()));
+    return { d, data: { icds, revs, corr }, gone, keptRevs: keptRevs.length, keptCorr: keptCorr.length };
+  };
+  const previewReplace = () => {
+    const p = planReplace(), now = fullSnapshot(), errs = [p.d.icd, p.d.rev, p.d.corr].flatMap(x => x.errors).concat(p.d.otherErrs);
+    const row = (t, a, b) => `<tr><td>${t}</td><td>${a}</td><td>${b}</td></tr>`;
+    const byCat = Object.entries(CATS).map(([k, v]) => row(`　${esc(v)}`, now.icds.filter(i => i.category === k).length, p.data.icds.filter(i => i.category === k).length)).join('');
+    const lost = Object.keys(CATS).filter(k => now.icds.some(i => i.category === k) && !p.data.icds.some(i => i.category === k));
+    $('#xl-result').innerHTML = `<div class="msg err" style="display:block;margin-bottom:8px">將<b>刪除本專案全部資料</b>，再寫入下表「匯入後」的內容。${lost.length ? `<br>注意：「${lost.map(k => esc(CATS[k])).join('、')}」匯入後會是 0 筆（沒有任何工作表提供這個類別）。` : ''}</div>
+      <table class="xl-sum"><thead><tr><th></th><th>目前</th><th>匯入後</th></tr></thead><tbody>${row('ICD', now.icds.length, p.data.icds.length)}${byCat}${row('版次紀錄', now.revs.length, p.data.revs.length + (p.keptRevs ? `（其中沿用原有 ${p.keptRevs}）` : ''))}${row('往來文件紀錄', now.corr.length, p.data.corr.length + (p.keptCorr ? `（沿用原有 ${p.keptCorr}）` : ''))}</tbody></table>
+      ${p.gone.length ? `<div class="xl-missing"><b>${p.gone.length} 筆 ICD 不在 Excel 裡，清除後不會再建立</b><ul>${p.gone.slice(0, 40).map(x => `<li><b>${esc(x.code)}</b> ${esc(fmtV(x.title))}</li>`).join('')}${p.gone.length > 40 ? '<li>…</li>' : ''}</ul></div>` : ''}
+      ${errs.length ? `<details open><summary class="err-t">Excel 中會略過的資料（${errs.length}）</summary><ul>${errs.slice(0, 30).map(x => `<li>${esc(x.sheet)} 第 ${x.row} 列：${esc(x.msg)}</li>`).join('')}</ul></details>` : ''}`;
+    $('#xl-apply').disabled = !p.data.icds.length;
+    if (!p.data.icds.length) $('#xl-result').insertAdjacentHTML('beforeend', '<p class="err-t">這份檔案沒有讀到任何 ICD，不能用來重新匯入。</p>');
+  };
+  const typedConfirm = text => (prompt(`${text}\n\n請輸入專案代碼「${S.project.code}」確認：`) || '').trim() === S.project.code;
+  const applyReplace = async btn => {
+    btn.disabled = true; const prog = t => { $('#xl-result').innerHTML = `<p class="muted">${esc(t)}</p>`; };
+    try {
+      prog('讀取目前資料…'); await reloadKeepProject();
+      const p = planReplace(); if (!p.data.icds.length) throw new Error('沒有讀到任何 ICD，已取消');
+      if (!typedConfirm(`即將刪除本專案全部 ${S.icds.length} 筆 ICD，改寫入 Excel 的 ${p.data.icds.length} 筆。`)) { btn.disabled = false; $('#xl-result').innerHTML = '<p class="muted">已取消，資料沒有任何變動。</p>'; return; }
+      if (S.icds.length) { prog('下載目前資料的備份…'); downloadBuffer(await (await standardWorkbook()).xlsx.writeBuffer(), `${S.project.code}_清除前備份_${todayCompact()}.xlsx`, XLSX_MIME); }
+      prog('建立還原點…'); await createFullBackup(pid, xs.fileName, p.data.icds.length);
+      prog('清除並寫入中…'); await replaceData(pid, p.data);
+      let note = '';
+      if ($('#xl-tpl').checked) { try { await saveTemplate(); note = '；已設為匯出範本'; } catch (er) { note = '；但設定匯出範本失敗：' + (er.message || errMsg(er)); } }
+      await reloadKeepProject();
+      $('#xl-result').innerHTML = `<div class="msg ok" style="display:block">已清除並重新匯入：ICD ${p.data.icds.length}、版次紀錄 ${p.data.revs.length}、往來文件 ${p.data.corr.length}${esc(note)}。需要回到原本資料時，按下方紀錄的「還原」。</div>`;
+      toast('已清除並重新匯入');
+    } catch (er) { $('#xl-result').innerHTML = `<div class="msg err" style="display:block">清除重匯失敗：${esc(er.message || errMsg(er))}</div>`; btn.disabled = false; }
+    loadBackups();
+  };
+  if ($('#xl-clearall')) $('#xl-clearall').onclick = async e => {
+    const btn = e.currentTarget; btn.disabled = true;
+    try {
+      await reloadKeepProject();
+      if (!S.icds.length) toast('目前沒有資料可清除');
+      else if (typedConfirm(`即將刪除本專案全部 ${S.icds.length} 筆 ICD，以及所有版次紀錄與往來文件。`)) {
+        downloadBuffer(await (await standardWorkbook()).xlsx.writeBuffer(), `${S.project.code}_清除前備份_${todayCompact()}.xlsx`, XLSX_MIME);
+        await createFullBackup(pid, '（全部清除）', 0);
+        await replaceData(pid, { icds: [], revs: [], corr: [] });
+        await reloadKeepProject(); invalidate(); toast('本專案資料已全部清除');
+        $('#xl-result').innerHTML = '<div class="msg ok" style="display:block">已全部清除。可接著選擇 Excel 檔匯入，或按下方紀錄的「還原」取回資料。</div>';
+      }
+    } catch (er) { $('#xl-result').innerHTML = `<div class="msg err" style="display:block">清除失敗：${esc(er.message || errMsg(er))}</div>`; }
+    btn.disabled = false; loadBackups();
+  };
+  const saveTemplate = async () => {
+    if (xs.buf.byteLength > 8 * 1024 * 1024) throw new Error('原檔超過 8 MB');
+    const mapping = { version: IO.VERSION, sheets: xs.cfgs.map(IO.slimCfg) };
+    const { error } = await S.sb.from('project_excel_files').upsert({ project_id: pid, file_name: xs.fileName, data: u8ToB64(new Uint8Array(xs.buf)), mapping, updated_by: S.profile.email, updated_at: new Date().toISOString() });
+    if (error) throw error;
+  };
+
   $('#xl-diff').onclick = () => {
     try {
+      $('#xl-apply').textContent = wiping() ? '清除全部並重新匯入' : '套用匯入';
+      if (wiping()) return previewReplace();
       const d = xs.diff = computeDiff(), n = x => x.news.length + x.updates.length;
       const row = (t, x) => `<tr><td>${t}</td><td>${x.news.length}</td><td>${x.updates.length}</td><td>${x.same}</td></tr>`;
       const errs = [d.icd, d.rev, d.corr].flatMap(x => x.errors).concat(d.otherErrs), warns = d.warns.concat([d.icd, d.rev, d.corr].flatMap(x => x.warnings));
@@ -736,6 +849,7 @@ async function openExcelDialog() {
     } catch (er) { xmsg('#xl-file-msg', '分析失敗：' + (er.message || er), 'err'); }
   };
   $('#xl-apply').onclick = async e => {
+    if (wiping()) return applyReplace(e.currentTarget);
     const btn = e.currentTarget; btn.disabled = true; const prog = t => { $('#xl-result').innerHTML = `<p class="muted">${esc(t)}</p>`; };
     const delWanted = !!xs.del, fails = [], stat = { icds: { n: 0, u: 0, d: 0 }, revs: { n: 0, u: 0 }, corr: { n: 0, u: 0 } };
     const payload = { icds: { new: [], upd: [] }, revs: { new: [], upd: [] }, corr: { new: [], upd: [] } };
@@ -784,12 +898,7 @@ async function openExcelDialog() {
       // 4) 範本
       let tplNote = '';
       if ($('#xl-tpl').checked) {
-        try {
-          if (xs.buf.byteLength > 8 * 1024 * 1024) throw new Error('原檔超過 8 MB');
-          const mapping = { version: IO.VERSION, sheets: xs.cfgs.map(IO.slimCfg) };
-          const { error } = await S.sb.from('project_excel_files').upsert({ project_id: pid, file_name: xs.fileName, data: u8ToB64(new Uint8Array(xs.buf)), mapping, updated_by: S.profile.email, updated_at: new Date().toISOString() });
-          if (error) throw error; tplNote = '；已設為匯出範本';
-        } catch (er) { fails.push('設定匯出範本：' + (er.message || errMsg(er))); }
+        try { await saveTemplate(); tplNote = '；已設為匯出範本'; } catch (er) { fails.push('設定匯出範本：' + (er.message || errMsg(er))); }
       }
       await reloadKeepProject();
       $('#xl-result').innerHTML = `<div class="msg ${fails.length ? 'err' : 'ok'}" style="display:block">匯入完成：ICD 新增 ${stat.icds.n}、更新 ${stat.icds.u}${stat.icds.d ? `、刪除 ${stat.icds.d}` : ''}；版次 新增 ${stat.revs.n}、更新 ${stat.revs.u}；往來文件 新增 ${stat.corr.n}、更新 ${stat.corr.u}${tplNote}。${hasBackup ? '結果不對時，可在下方「匯入紀錄與還原」還原這次匯入。' : ''}${fails.length ? `<br>有 ${fails.length} 項失敗：<br>${fails.slice(0, 8).map(esc).join('<br>')}` : ''}</div>`;
